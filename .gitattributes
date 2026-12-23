@@ -1,0 +1,2 @@
+# Keep the public privacy notices byte-exact with kitty: LF only, no conversion.
+docs/privacy-notice/** text eol=lf
