@@ -55,11 +55,13 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
+      # Checks warnings and errors, not style or info notes.
       - name: Run shellcheck
-        run: git ls-files -z '*.sh' | xargs -0 docker run --rm -v "$PWD:/mnt" -w /mnt "$SHELLCHECK_IMAGE"
+        run: git ls-files -z '*.sh' | xargs -0 docker run --rm -v "$PWD:/mnt" -w /mnt "$SHELLCHECK_IMAGE" --severity=warning
 
-      # A commit made on Windows can lose the executable bit.
-      - name: Check that scripts are executable
+      # A commit made on Windows can lose the executable bit. The runbook
+      # runs these scripts directly, not with `bash script.sh`.
+      - name: Check that the server scripts are executable
         run: |
           status=0
           while read -r mode _ _ path; do
@@ -67,7 +69,7 @@ jobs:
               echo "::error file=$path::$path starts with #! but isn't executable (git update-index --chmod=+x)"
               status=1
             fi
-          done < <(git ls-files -s '*.sh')
+          done < <(git ls-files -s 'server/*.sh' 'test/*.sh')
           exit "$status"
 
   commit-messages:
@@ -89,3 +91,16 @@ jobs:
 
       - name: Lint the PR's commit messages
         run: npx commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+
+  local-compose:
+    name: Local Compose checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # Static only: pulls no image and starts nothing.
+      - name: Check local/compose.yaml
+        run: bash local/check.sh

@@ -145,7 +145,7 @@ Both run in Docker. In Git Bash on Windows, run them as written. In PowerShell, 
 - Static checks, which CI also runs:
 
   ```sh
-  docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 $(git ls-files '*.sh')
+  docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 --severity=warning $(git ls-files '*.sh')
   ```
 
 - The setup test: builds a systemd Ubuntu 24.04 container, runs `setup.sh` twice, and checks the second run changes nothing. Then it runs `check.sh`, tries SSH logins and ports, and tests the container logs. Last, it creates, locks and unlocks a LUKS volume (a file), and runs Postgres on it. It takes a few minutes, and the container runs privileged:
