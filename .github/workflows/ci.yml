@@ -38,9 +38,10 @@ jobs:
           "$RUNNER_TEMP/gitleaks" version
 
       - name: Scan the PR's commits
+        # git log -p skips merge diffs; --diff-merges=first-parent adds them.
         run: |
           "$RUNNER_TEMP/gitleaks" git --redact --verbose --exit-code 1 \
-            --log-opts="${BASE_SHA}..${HEAD_SHA}" .
+            --log-opts="--diff-merges=first-parent ${BASE_SHA}..${HEAD_SHA}" .
 
   commit-messages:
     name: Commit messages
