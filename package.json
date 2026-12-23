@@ -1,0 +1,9 @@
+{
+  "name": "kitty-ops",
+  "private": true,
+  "description": "CI tooling for kitty-ops. This repo holds no app code.",
+  "devDependencies": {
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0"
+  }
+}
