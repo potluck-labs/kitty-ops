@@ -1,1 +1,3 @@
 node_modules/
+# Local values for the Compose stack in local/. Never commit them.
+.env

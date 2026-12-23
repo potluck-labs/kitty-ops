@@ -1,0 +1,78 @@
+# Both develop images on one machine, for the smoke checklist
+# (docs/smoke-checklist.md). Values come from local/.env, which Git ignores.
+# No service publishes a port (ADR 0006): the bot long-polls Telegram and
+# reaches the backend over the private network.
+name: kitty-local
+
+services:
+  postgres:
+    # The same image the backend tests against (kitty-backend db/Dockerfile).
+    image: postgres:18.7-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    environment:
+      # The first user is the owner role that migrations log in as.
+      POSTGRES_USER: kitty_owner
+      POSTGRES_PASSWORD: ${KITTY_OWNER_PASSWORD:?set KITTY_OWNER_PASSWORD in local/.env}
+      POSTGRES_DB: kitty
+    volumes:
+      # Postgres 18 keeps its data under /var/lib/postgresql/18, not .../data.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "--username=kitty_owner", "--dbname=kitty"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks: [kitty]
+
+  migrate:
+    # A one-off run of the backend image as kitty_owner. It must exit 0
+    # before the backend starts.
+    # The develop image doesn't ship dbmate or db/migrations yet, so this
+    # fails today. The command mirrors the backend's `db:migrate` script;
+    # follow whatever kitty-backend#13 settles on.
+    image: ghcr.io/potluck-labs/kitty-backend:develop
+    command: ["dbmate", "--env", "OWNER_DATABASE_URL", "--no-dump-schema", "up"]
+    environment:
+      OWNER_DATABASE_URL: postgres://kitty_owner:${KITTY_OWNER_PASSWORD:?set KITTY_OWNER_PASSWORD in local/.env}@postgres:5432/kitty?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks: [kitty]
+
+  backend:
+    image: ghcr.io/potluck-labs/kitty-backend:develop
+    # The image's own HEALTHCHECK calls GET /health.
+    environment:
+      # Nothing sets kitty_app's password yet. See the README.
+      DATABASE_URL: postgres://kitty_app:${KITTY_APP_PASSWORD:?set KITTY_APP_PASSWORD in local/.env}@postgres:5432/kitty?sslmode=disable
+      TELEGRAM_CHANNEL_API_KEY: ${CHANNEL_API_KEY:?set CHANNEL_API_KEY in local/.env}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [kitty]
+
+  bot:
+    image: ghcr.io/potluck-labs/kitty-telegram-bot:develop
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?set TELEGRAM_BOT_TOKEN in local/.env}
+      CHANNEL_API_KEY: ${CHANNEL_API_KEY:?set CHANNEL_API_KEY in local/.env}
+      BACKEND_URL: http://backend:3000
+      ALLOWED_USERS: ${ALLOWED_USERS?list ALLOWED_USERS in local/.env}
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [kitty]
+
+  redis:
+    # Milestone 1 stores nothing in Redis. Persistence is off (ADR 0010).
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks: [kitty]
+
+networks:
+  kitty: {}
+
+volumes:
+  postgres-data: {}
