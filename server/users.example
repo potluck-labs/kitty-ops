@@ -1,0 +1,17 @@
+# The users file for setup.sh. Copy it outside the repo, fill it in, and
+# pass its path to setup.sh and check.sh.
+#
+# One line per SSH public key: <name> <public key>
+# - Each developer gets a personal account with sudo. A name may appear on
+#   several lines, one per key.
+# - "deploy" is the user CI logs in as. Its keys come from the deploy
+#   pipelines, one line per key. Leave it out until a key exists.
+# - The file lists every key. A key that isn't listed is removed from that
+#   user's authorized_keys on the next run.
+#
+# Public keys only. Never a private key, password or passphrase.
+
+alice ssh-ed25519 AAAA...replace-with-the-whole-public-key... alice@laptop
+bob ssh-ed25519 AAAA...replace-with-the-whole-public-key... bob@laptop
+deploy ssh-ed25519 AAAA...replace-with-the-ci-public-key... kitty-backend-ci
+deploy ssh-ed25519 AAAA...replace-with-the-ci-public-key... kitty-telegram-bot-ci

@@ -1,4 +1,9 @@
 # Keep the public privacy notices byte-exact with kitty: LF only, no conversion.
 docs/privacy-notice/** text eol=lf
-# Shell scripts run on Linux CI and in Git Bash; CRLF breaks them.
+
+# Shell scripts run on Linux, in CI and on the server, and in Git Bash.
+# CRLF breaks them.
 *.sh text eol=lf
+server/** text eol=lf
+test/** text eol=lf
+.shellcheckrc text eol=lf

@@ -43,6 +43,35 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --redact --verbose --exit-code 1 \
             --log-opts="--diff-merges=first-parent ${BASE_SHA}..${HEAD_SHA}" .
 
+  shell-scripts:
+    name: Shell scripts
+    runs-on: ubuntu-24.04
+    env:
+      # The same image as the local check in docs/runbook.md.
+      SHELLCHECK_IMAGE: koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # Checks warnings and errors, not style or info notes.
+      - name: Run shellcheck
+        run: git ls-files -z '*.sh' | xargs -0 docker run --rm -v "$PWD:/mnt" -w /mnt "$SHELLCHECK_IMAGE" --severity=warning
+
+      # A commit made on Windows can lose the executable bit. The runbook
+      # runs these scripts directly, not with `bash script.sh`.
+      - name: Check that the server scripts are executable
+        run: |
+          status=0
+          while read -r mode _ _ path; do
+            if [ "$(head -c 2 "$path")" = '#!' ] && [ "$mode" != 100755 ]; then
+              echo "::error file=$path::$path starts with #! but isn't executable (git update-index --chmod=+x)"
+              status=1
+            fi
+          done < <(git ls-files -s 'server/*.sh' 'test/*.sh')
+          exit "$status"
+
   commit-messages:
     name: Commit messages
     runs-on: ubuntu-24.04
