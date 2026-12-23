@@ -111,6 +111,9 @@ expect_not "deploy can't sudo" ssh_as deploy deploy sudo -n true
 expect "deploy sees the kitty network" ssh_as deploy deploy docker network inspect kitty
 
 echo "== Updates"
+# The test image installs the packages ahead, so the lists may be missing.
+apt-get -qq update >/dev/null 2>&1
+expect "apt knows Docker's repository" grep -q download.docker.com <(apt-cache policy docker-ce)
 uu_log=$(unattended-upgrade --dry-run -d 2>&1)
 expect "unattended-upgrades allows Docker's repository" grep -q 'origin=Docker' <<<"$uu_log"
 expect_not "unattended-upgrades doesn't skip Docker's repository" grep -q 'Marking not allowed.*o=Docker' <<<"$uu_log"

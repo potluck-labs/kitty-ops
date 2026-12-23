@@ -39,6 +39,14 @@ docker run -d --name "$name" --privileged \
 
 docker exec "$name" systemctl is-system-running --wait >/dev/null || true
 
+# The test pulls these images inside the server. Pull them on the host,
+# where Docker caches them, and load them in, so a run downloads nothing.
+test_images=(busybox:1.37 postgres:18-alpine)
+for image_name in "${test_images[@]}"; do
+  docker image inspect "$image_name" >/dev/null 2>&1 || docker pull -q "$image_name" >/dev/null
+done
+docker save "${test_images[@]}" | docker exec -i "$name" docker load -q >/dev/null
+
 docker exec "$name" mkdir -p /opt/kitty-ops
 docker cp server "$name":/opt/kitty-ops/server
 docker cp test/server/inside.sh "$name":/opt/kitty-ops/inside.sh
