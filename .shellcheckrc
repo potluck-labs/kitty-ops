@@ -1,0 +1,5 @@
+# Follow `. lib.sh` and similar.
+external-sources=true
+# The check scripts call most functions through a helper, such as
+# `check "what" some_function`, which shellcheck can't see.
+disable=SC2329
