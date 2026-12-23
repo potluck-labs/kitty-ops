@@ -62,3 +62,16 @@ jobs:
 
       - name: Lint the PR's commit messages
         run: npx commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+
+  local-compose:
+    name: Local Compose checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # Static only: pulls no image and starts nothing.
+      - name: Check local/compose.yaml
+        run: bash local/check.sh
