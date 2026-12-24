@@ -63,7 +63,7 @@ and follow [Bring the server back after a reboot](#bring-the-server-back-after-a
 
 ## Logs
 
-Every container logs to the systemd journal, and the journal keeps nothing older than 30 days.
+Every container logs to the systemd journal. The journal keeps an entry at most 29 days, a day under the 30-day cap: it drops each daily journal file once its newest entry is 27 days old.
 
 ```sh
 sudo docker logs <container>
@@ -121,7 +121,7 @@ Steps:
 - SSH with password login and root login off.
 - `ufw` allowing only port 22 in. Compose files must not publish ports, since Docker-published ports bypass `ufw` (ADR 0006).
 - `unattended-upgrades`, with automatic reboots off.
-- The journal keeps container logs for at most 30 days, and Docker's default log driver is `journald`.
+- The journal keeps container logs for at most 29 days, under the 30-day cap, and Docker's default log driver is `journald`.
 - The LUKS volume at `/srv/kitty-data`, listed in `/etc/crypttab` and `/etc/fstab` with `noauto`, so nothing unlocks or mounts it at boot, and with no key file.
 - Docker from Ubuntu's packages, starting only while the volume is mounted.
 - The `deploy` user that CI logs in as. It is in the `docker` group, which equals root on this server, and has no sudo.

@@ -296,13 +296,14 @@ setup_journald() {
   # logs to the journal instead (daemon.json below), and the journal
   # drops what is older than 30 days. journald deletes a journal file once
   # its newest entry is older than MaxRetentionSec, and starts a new file
-  # each MaxFileSec, so an entry lives at most 28 days + 1 day, plus up to
-  # a day until the next rotation runs that cleanup.
+  # each MaxFileSec, so an entry lives at most 27 days + 1 day, plus up to
+  # a day until the next rotation runs that cleanup: 29 days, a day under
+  # the cap.
   if put_file /etc/systemd/journald.conf.d/kitty.conf 644 root:root <<'EOF'; then
 # Managed by kitty-ops server/setup.sh
 [Journal]
 Storage=persistent
-MaxRetentionSec=28day
+MaxRetentionSec=27day
 MaxFileSec=1day
 EOF
     systemctl restart systemd-journald.service

@@ -248,6 +248,7 @@ EOF
     # journald drops a journal file once its newest entry passes
     # MaxRetentionSec, so an entry can live MaxRetentionSec plus one file's
     # span (MaxFileSec), plus up to a day until the next daily rotation.
+    # That must stay a day under 30, as a margin for clock and timer drift.
     config=$(systemd-analyze cat-config systemd/journald.conf)
     last() { grep "^$1=" <<<"$config" | tail -n1 | cut -d= -f2; }
     [[ $(last Storage) == persistent ]] || fail "the journal is not kept on disk"
@@ -255,8 +256,8 @@ EOF
     [[ $retention =~ ^([0-9]+)day$ ]] || fail "MaxRetentionSec is not in days: $retention"
     days=${BASH_REMATCH[1]}
     [[ $file_span == 1day ]] || fail "MaxFileSec is not 1day: $file_span"
-    ((days + 1 + 1 <= 30)) || fail "entries can outlive 30 days: $retention"
-    ok "the journal keeps no entry past 30 days"
+    ((days + 1 + 1 <= 29)) || fail "entries can live past 29 days: $retention"
+    ok "the journal keeps no entry past 29 days, a day under the 30-day cap"
     ;;
 
   power-off)
