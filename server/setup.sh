@@ -158,6 +158,9 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 PubkeyAuthentication yes
 EOF
+    # sshd -t fails without its runtime directory, which systemd creates
+    # only once ssh.service has run since boot.
+    install -d -m 755 /run/sshd
     sshd -t || die "sshd rejects its config. Fix it before you log out."
     # Ubuntu 24.04 starts sshd from ssh.socket, so ssh.service may not be
     # running yet. If it isn't, the next login reads the new config.

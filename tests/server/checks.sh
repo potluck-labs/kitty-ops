@@ -79,6 +79,11 @@ EOF
     ;;
 
   first-run)
+    # As on a server where nobody has logged in over SSH since boot, say
+    # from the provider's console: ssh.socket listens, but sshd has not
+    # run yet, so its runtime directory /run/sshd doesn't exist.
+    systemctl stop ssh.service 2>/dev/null
+    rm -rf /run/sshd
     # The first run formats the volume. cryptsetup asks for the
     # passphrase twice on a terminal and reads one line at a time from a
     # pipe, so feed it once for luksFormat and once for open.
