@@ -13,22 +13,22 @@
 # No job writes a dump or a temporary copy to the root disk (ADR 0010).
 # The dumps stream straight into restic, and every file a job needs or
 # writes, its settings too, lives on the LUKS volume. While the volume is
-# locked, every job fails and writes nothing.
+# locked, every job fails and writes nothing (local ADR 0002).
 set -euo pipefail
 
-# setup.sh fills in the volume's mapping name and mount point as it
-# installs this script, so setup.sh is the one place that sets them. Run
-# the installed copy.
+# setup.sh fills in the volume's mapping name, its mount point, and the
+# path of the restic it pins, since Ubuntu's own is too old. It does so as
+# it installs this script, so setup.sh is the one place that sets them.
+# Run the installed copy.
 readonly volume_name='@VOLUME_NAME@'
 readonly mount_point='@MOUNT_POINT@'
+readonly restic='@RESTIC@'
 readonly dumps_dir=$mount_point/dumps
 readonly backup_dir=$mount_point/backup
 readonly config=$backup_dir/kitty-jobs.env
 # One restic host name for every snapshot, so a rebuilt server carries on
 # the same snapshot history and retention.
 readonly restic_host=kitty
-# setup.sh installs this pinned restic. Ubuntu's own is too old.
-readonly restic=/usr/local/bin/restic
 # The restore test's throwaway Postgres: its container, its data directory
 # on the volume, and its superuser, a name no restored role has.
 readonly restore_container=kitty-restore-test
@@ -80,8 +80,8 @@ run_restic() {
   "$restic" "${options[@]}" "$@"
 }
 
-# container PROJECT SERVICE: the ID of that Compose service's container.
-container() {
+# container_id PROJECT SERVICE: the ID of that Compose service's container.
+container_id() {
   local ids
   ids=$(docker ps --all --quiet \
     --filter "label=com.docker.compose.project=$1" \
@@ -104,7 +104,7 @@ backup_stream() {
 cmd_backup() {
   load_config
   local postgres
-  postgres=$(container "$KITTY_BACKEND_PROJECT" "$KITTY_POSTGRES_SERVICE")
+  postgres=$(container_id "$KITTY_BACKEND_PROJECT" "$KITTY_POSTGRES_SERVICE")
   backup_stream kitty.dump docker exec "$postgres" \
     pg_dump --format=custom --username="$KITTY_DB_USER" --dbname="$KITTY_DB_NAME"
   backup_stream globals.sql docker exec "$postgres" \
@@ -145,7 +145,7 @@ remove_restore() {
 cmd_restore_test() {
   load_config
   local live image live_counts newest restored_counts found
-  live=$(container "$KITTY_BACKEND_PROJECT" "$KITTY_POSTGRES_SERVICE")
+  live=$(container_id "$KITTY_BACKEND_PROJECT" "$KITTY_POSTGRES_SERVICE")
   # The same Postgres image as the live one, so the dump restores as is.
   image=$(docker inspect --format '{{.Image}}' "$live")
   # Count the live rows first, as close to the latest backup as possible.
@@ -200,7 +200,7 @@ cmd_restore_test() {
 # require_healthy PROJECT SERVICE: fails unless that container is healthy.
 require_healthy() {
   local id status health started
-  id=$(container "$1" "$2")
+  id=$(container_id "$1" "$2")
   read -r status health started < <(docker inspect --format \
     '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}' \
     "$id")

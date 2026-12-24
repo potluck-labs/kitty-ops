@@ -77,6 +77,32 @@ snapshot_count() {
 # job_log UNIT: the last lines a job wrote, for a failure message.
 job_log() { journalctl -q -o cat -n 15 -u "$1"; }
 
+# run_job UNIT: runs a job as its timer would, and fails if the job does.
+run_job() {
+  systemctl start "$1" || fail "$1 failed:
+$(job_log "$1")"
+}
+
+# wait_for_ping CHECK: fails unless CHECK gets a new ping within 140
+# seconds, long enough for the per-minute timer and the bot's first
+# minute up.
+wait_for_ping() {
+  local before
+  before=$(pings_of "$1")
+  for _ in $(seq 140); do
+    (($(pings_of "$1") > before)) && return
+    sleep 1
+  done
+  fail "no $1 ping in 140 seconds:
+$(job_log "kitty-$1.service")"
+}
+
+# Healthchecks.io: a local server that logs each ping.
+start_fake_healthchecks() {
+  systemd-run --quiet --unit=fake-healthchecks \
+    python3 /kitty-ops/tests/server/fake-healthchecks.py 8099 "$pings"
+}
+
 # The runbook's search for dump files on the root disk, Verify the
 # server step 7, limited to files newer than FILE.
 dump_files_newer_than() {
@@ -330,9 +356,7 @@ $reloads"
     ;;
 
   backup-stand-ins)
-    # Healthchecks.io: a local server that logs each ping.
-    systemd-run --quiet --unit=fake-healthchecks \
-      python3 /kitty-ops/tests/server/fake-healthchecks.py 8099 "$pings"
+    start_fake_healthchecks
     # The backup provider: an SFTP account on this box, reached with a key,
     # as a storage box would be.
     useradd --create-home --shell /bin/bash backup-provider
@@ -414,9 +438,7 @@ EOF
     before=$(pings_of backup)
     touch /tmp/before-backup
     sleep 1
-    systemctl start kitty-backup.service ||
-      fail "the backup failed:
-$(job_log kitty-backup.service)"
+    run_job kitty-backup.service
     [[ $(snapshot_count kitty.dump) == 1 ]] || fail "no snapshot holds /kitty.dump"
     [[ $(snapshot_count globals.sql) == 1 ]] || fail "no snapshot holds /globals.sql"
     [[ $(kitty-jobs restic dump --host kitty --path /kitty.dump latest /kitty.dump |
@@ -438,6 +460,8 @@ $(job_log kitty-backup.service)"
     cp "$jobs_env" /root/kitty-jobs.env.good
     # The last value wins, so pg_dump asks for a database that isn't there.
     echo "KITTY_DB_NAME='no_such_database'" >>"$jobs_env"
+    # Old deploy dumps must go even while the backups fail.
+    sudo -u deploy touch -d '31 days ago' "$dumps/kitty-old.dump"
     snapshots_before=$(snapshot_count kitty.dump) before=$(pings_of backup)
     touch /tmp/before-failed-backup
     sleep 1
@@ -454,15 +478,16 @@ $(job_log kitty-backup.service)"
     found=$(dump_files_newer_than /tmp/before-failed-backup)
     [[ -z $found ]] || fail "the failed backup left dump files: $found"
     ok "a dump command that fails leaves no new snapshot and sends no ping"
+    [[ ! -e $dumps/kitty-old.dump ]] ||
+      fail "a failed backup kept a deploy dump older than 30 days"
+    ok "deploy dumps older than 30 days go even while the backups fail"
     ;;
 
   deploy-dumps-pruned)
     # As the backend deploy leaves them, one dated file per deploy.
     sudo -u deploy touch -d '31 days ago' "$dumps/kitty-31-days.dump"
     sudo -u deploy touch -d '29 days ago' "$dumps/kitty-29-days.dump"
-    systemctl start kitty-backup.service ||
-      fail "the backup failed:
-$(job_log kitty-backup.service)"
+    run_job kitty-backup.service
     [[ ! -e $dumps/kitty-31-days.dump ]] || fail "a deploy dump older than 30 days is still there"
     [[ -e $dumps/kitty-29-days.dump ]] || fail "a deploy dump younger than 30 days was deleted"
     rm "$dumps/kitty-29-days.dump"
@@ -488,9 +513,7 @@ $(job_log kitty-backup.service)"
         --stdin --stdin-filename kitty.dump \
         --time "$(date -d "@$(((now / 86400 - days) * 86400 + 43200))" '+%F %T')"
     done
-    systemctl start kitty-backup.service ||
-      fail "the backup failed:
-$(job_log kitty-backup.service)"
+    run_job kitty-backup.service
     kept=" $(kitty-jobs restic snapshots --json --host kitty --path /kitty.dump |
       python3 -c 'import json, sys
 print(" ".join(t for s in json.load(sys.stdin) for t in s.get("tags") or []))') "
@@ -522,9 +545,7 @@ print(sum(len(g.get("remove") or []) for g in json.load(sys.stdin)))')
     volumes_before=$(docker volume ls --quiet | sort)
     touch /tmp/before-restore-test
     sleep 1
-    systemctl start kitty-restore-test.service ||
-      fail "the restore test failed:
-$(job_log kitty-restore-test.service)"
+    run_job kitty-restore-test.service
     [[ $(pings_of backup) == $((backups + 1)) ]] || fail "the restore test took no fresh backup first"
     newest=$(sql kitty <<<'SELECT id FROM users ORDER BY id DESC LIMIT 1')
     log=$(journalctl -q -o cat -u kitty-restore-test.service \
@@ -569,15 +590,7 @@ $(cat /tmp/bad-restore.log)"
     ;;
 
   alive-pings-while-healthy)
-    before=$(pings_of alive)
-    # The timer runs the check each minute. The bot's stand-in has no
-    # healthcheck, so the check also waits until it has been up a minute.
-    for _ in $(seq 140); do
-      (($(pings_of alive) > before)) && break
-      sleep 1
-    done
-    (($(pings_of alive) > before)) || fail "no per-minute ping in 140 seconds:
-$(job_log kitty-alive.service)"
+    wait_for_ping alive
     ok "while the backend and the bot are healthy, Healthchecks.io gets a ping every minute"
     ;;
 
@@ -691,8 +704,7 @@ EOF
   jobs-fail-while-locked)
     # The fake Healthchecks.io went with the reboot. Bring it back, so a
     # ping would land if a job sent one.
-    systemd-run --quiet --unit=fake-healthchecks \
-      python3 /kitty-ops/tests/server/fake-healthchecks.py 8099 "$pings"
+    start_fake_healthchecks
     before=$(grep -c . "$pings")
     touch /tmp/before-locked-jobs
     sleep 1
@@ -740,18 +752,10 @@ $(job_log kitty-backup.service)"
     ;;
 
   jobs-come-back)
-    before=$(pings_of alive)
-    for _ in $(seq 140); do
-      (($(pings_of alive) > before)) && break
-      sleep 1
-    done
-    (($(pings_of alive) > before)) || fail "no per-minute ping after the unlock:
-$(job_log kitty-alive.service)"
+    wait_for_ping alive
     ok "after the unlock, the per-minute ping comes back"
     before=$(pings_of backup)
-    systemctl start kitty-backup.service ||
-      fail "the backup failed after the unlock:
-$(job_log kitty-backup.service)"
+    run_job kitty-backup.service
     [[ $(pings_of backup) == $((before + 1)) ]] || fail "the backup did not ping after the unlock"
     ok "after the unlock, the backup works again"
     ;;

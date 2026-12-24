@@ -18,6 +18,7 @@ readonly BACKUP_DIR=$MOUNT_POINT/backup
 # --stdin-from-command. Update the version and both checksums together,
 # from the release's SHA256SUMS.
 readonly RESTIC_VERSION=0.20.0
+readonly RESTIC=/usr/local/bin/restic
 declare -rA RESTIC_SHA256=(
   [amd64]=0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
   [arm64]=1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef
@@ -61,6 +62,16 @@ rewrote_file() {
 # write_file PATH MODE OWNER:GROUP < CONTENT
 # Like rewrote_file, for a file that nothing needs to reload.
 write_file() { rewrote_file "$@" || return 0; }
+
+# install_script NAME: installs server/NAME as /usr/local/sbin/NAME, with
+# the volume's mapping name, its mount point, and the restic path filled
+# in, so this script is the one place that sets them.
+install_script() {
+  local script
+  script=$(sed -e "s|@VOLUME_NAME@|$VOLUME_NAME|g" -e "s|@MOUNT_POINT@|$MOUNT_POINT|g" \
+    -e "s|@RESTIC@|$RESTIC|g" "$SCRIPT_DIR/$1") || die "cannot read $SCRIPT_DIR/$1"
+  write_file "/usr/local/sbin/$1" 755 root:root <<<"$script"
+}
 
 # Set it after changing a file that systemd reads, such as a unit drop-in
 # or /etc/fstab, then call reload_systemd before relying on the change.
@@ -310,11 +321,7 @@ setup_volume() {
     changed "made the empty $MOUNT_POINT immutable"
   fi
 
-  # kitty-unlock gets its mapping name and mount point from here.
-  local unlock_script
-  unlock_script=$(sed -e "s|@VOLUME_NAME@|$VOLUME_NAME|g" \
-    -e "s|@MOUNT_POINT@|$MOUNT_POINT|g" "$SCRIPT_DIR/kitty-unlock")
-  write_file /usr/local/sbin/kitty-unlock 755 root:root <<<"$unlock_script"
+  install_script kitty-unlock
 
   if [[ ! -b /dev/mapper/$VOLUME_NAME ]]; then
     die "the LUKS volume is locked. Unlock it as docs/runbook.md says, then run this script again."
@@ -429,7 +436,7 @@ setup_network() {
 
 setup_restic() {
   # Ubuntu 24.04's restic is 0.16, too old for --stdin-from-command.
-  if [[ $(/usr/local/bin/restic version 2>/dev/null) == "restic $RESTIC_VERSION "* ]]; then
+  if [[ $("$RESTIC" version 2>/dev/null) == "restic $RESTIC_VERSION "* ]]; then
     return
   fi
   local arch tmp
@@ -443,13 +450,13 @@ setup_restic() {
   sha256sum --check --strict --quiet <<<"${RESTIC_SHA256[$arch]}  $tmp/restic.bz2" ||
     die "the restic download does not match its checksum"
   bunzip2 "$tmp/restic.bz2"
-  install -m 755 "$tmp/restic" /usr/local/bin/restic
+  install -m 755 "$tmp/restic" "$RESTIC"
   rm -rf "$tmp"
   changed "installed restic $RESTIC_VERSION"
 }
 
 # The jobs may write only to the volume, so systemd itself stops any dump
-# or temporary copy from landing on the root disk.
+# or temporary copy from landing on the root disk (local ADR 0002).
 readonly JOB_SANDBOX="ProtectSystem=strict
 ReadWritePaths=$MOUNT_POINT"
 
@@ -463,23 +470,20 @@ setup_jobs() {
   setup_restic
   # The jobs' settings, secrets, restic cache, and temporary files.
   ensure_volume_dir "$BACKUP_DIR" 700 root:root
-  local jobs_script
-  # kitty-jobs gets its mapping name and mount point from here.
-  jobs_script=$(sed -e "s|@VOLUME_NAME@|$VOLUME_NAME|g" \
-    -e "s|@MOUNT_POINT@|$MOUNT_POINT|g" "$SCRIPT_DIR/kitty-jobs")
-  write_file /usr/local/sbin/kitty-jobs 755 root:root <<<"$jobs_script"
+  install_script kitty-jobs
 
   # Each service pings Healthchecks.io as its last step, so a failed step
-  # sends no ping, and the missing ping is the alert.
+  # sends no ping, and the missing ping is the alert. Old deploy dumps go
+  # first, so they go even while the backups fail.
   install_unit kitty-backup.service <<EOF
 # Managed by kitty-ops server/setup.sh
 [Unit]
-Description=Back up the Kitty database to restic, delete old deploy dumps, then ping Healthchecks.io
+Description=Delete old deploy dumps, back up the Kitty database to restic, then ping Healthchecks.io
 
 [Service]
 Type=oneshot
+ExecStartPre=/usr/local/sbin/kitty-jobs prune-dumps
 ExecStart=/usr/local/sbin/kitty-jobs backup
-ExecStart=/usr/local/sbin/kitty-jobs prune-dumps
 ExecStart=/usr/local/sbin/kitty-jobs ping backup
 TimeoutStartSec=45min
 $JOB_SANDBOX

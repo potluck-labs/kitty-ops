@@ -1,8 +1,9 @@
 # A stand-in for a fresh Ubuntu 24.04 VPS, for tests/server/run.sh.
 # It boots systemd, has the stock OpenSSH server, and carries the
 # cloud-init SSH drop-in that turns password login on, as provider
-# images often do, and python3, as cloud images do. Unlike the Docker base image, a VPS lets package
-# scripts start services, so policy-rc.d goes.
+# images often do. It has python3, as cloud images do. Unlike the Docker
+# base image, a VPS lets package scripts start services, so policy-rc.d
+# goes.
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
