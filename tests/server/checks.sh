@@ -6,6 +6,7 @@ set -euo pipefail
 setup=/kitty-ops/server/setup.sh
 conf=/root/setup.conf
 passphrase=/root/test-passphrase
+dumps=/srv/kitty-data/dumps
 
 fail() {
   echo "FAIL [$phase]: $*" >&2
@@ -51,6 +52,8 @@ snapshot() {
     docker network inspect -f '{{.Id}}' kitty 2>&1 || true
   fi
   findmnt -n -o SOURCE,TARGET,OPTIONS /srv/kitty-data || true
+  # A chmod or chown changes no modification time, so list them here.
+  stat -c '%n %a %U:%G' "$dumps" 2>&1 || true
 }
 
 phase=${1:?usage: checks.sh <phase>}
@@ -226,6 +229,26 @@ $reloads"
     ok "the kitty network exists"
     ;;
 
+  dumps-dir-on-volume)
+    [[ -d $dumps ]] || fail "$dumps does not exist"
+    [[ $(findmnt -n -o SOURCE -T "$dumps") == /dev/mapper/kitty-data ]] ||
+      fail "$dumps is not on the LUKS volume"
+    [[ $(stat -c '%a %U:%G' "$dumps") == '700 deploy:deploy' ]] ||
+      fail "$dumps is not deploy's alone: $(stat -c '%a %U:%G' "$dumps")"
+    ssh_as deploy /root/deploy-key "echo dump >$dumps/probe.dump && rm $dumps/probe.dump" ||
+      fail "deploy cannot write a dump into $dumps over SSH"
+    ! sudo -u alice ls "$dumps" >/dev/null 2>&1 || fail "another user can read $dumps"
+    ! sudo -u alice touch "$dumps/x" 2>/dev/null || fail "another user can write to $dumps"
+    ok "the dumps directory is on the volume, and only deploy can use it"
+    chown root:root "$dumps"
+    chmod 755 "$dumps"
+    "$setup" "$conf" </dev/null >/tmp/run-repair.log 2>&1 ||
+      fail "setup.sh failed, see /tmp/run-repair.log"
+    [[ $(stat -c '%a %U:%G' "$dumps") == '700 deploy:deploy' ]] ||
+      fail "setup.sh did not repair $dumps: $(stat -c '%a %U:%G' "$dumps")"
+    ok "setup.sh puts back the dumps directory's owner and mode"
+    ;;
+
   container-logs-go-to-journald)
     [[ $(docker info -f '{{.LoggingDriver}}') == journald ]] ||
       fail "Docker's default log driver is not journald"
@@ -292,6 +315,19 @@ EOF
       fail "setup.sh did not point to the runbook: $(cat /tmp/run-locked.log)"
     ! grep -q '^changed:' /tmp/run-locked.log || fail "setup.sh changed things while locked"
     ok "setup.sh with the volume locked changes nothing and points to the runbook"
+    ;;
+
+  dumps-fail-while-locked)
+    [[ ! -e $dumps ]] || fail "$dumps exists while the volume is locked"
+    # A deploy's dump step, and one that tries to make the directory first.
+    ! sudo -u deploy sh -c "echo dump >$dumps/deploy.dump" 2>/dev/null ||
+      fail "deploy wrote a dump while the volume is locked"
+    ! sudo -u deploy sh -c "mkdir -p $dumps && echo dump >$dumps/deploy.dump" 2>/dev/null ||
+      fail "deploy made $dumps and wrote a dump while the volume is locked"
+    ! mkdir -p "$dumps" 2>/dev/null || fail "root can make $dumps on the root disk"
+    [[ -z $(ls -A /srv/kitty-data) ]] ||
+      fail "files landed on the root disk: $(ls -A /srv/kitty-data)"
+    ok "with the volume locked, a dump fails and writes nothing"
     ;;
 
   runbook-unlock)

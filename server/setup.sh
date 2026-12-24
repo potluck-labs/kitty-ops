@@ -12,6 +12,7 @@ readonly SSHD_DROP_IN=/etc/ssh/sshd_config.d/00-kitty.conf
 readonly SUDOERS_FILE=/etc/sudoers.d/kitty-admins
 readonly VOLUME_NAME=kitty-data
 readonly MOUNT_POINT=/srv/kitty-data
+readonly DUMPS_DIR=$MOUNT_POINT/dumps
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
 
@@ -380,6 +381,21 @@ setup_deploy_user() {
   set_authorized_keys deploy "$deploy_keys"
 }
 
+setup_dumps_dir() {
+  # The backend deploy's pg_dump before it migrates goes here and nowhere
+  # else, so no copy of the database lands on the unencrypted root disk
+  # (ADR 0010). setup_volume has mounted the volume or stopped the script.
+  mountpoint -q "$MOUNT_POINT" || die "$MOUNT_POINT is not mounted"
+  if [[ ! -d $DUMPS_DIR ]]; then
+    install -d -m 700 -o deploy -g deploy "$DUMPS_DIR"
+    changed "created $DUMPS_DIR"
+  elif [[ $(stat -c '%a %U:%G' "$DUMPS_DIR") != '700 deploy:deploy' ]]; then
+    chown deploy:deploy "$DUMPS_DIR"
+    chmod 700 "$DUMPS_DIR"
+    changed "made $DUMPS_DIR deploy's alone"
+  fi
+}
+
 setup_network() {
   # The backend and bot stacks meet on this network (ADR 0006).
   if ! docker network inspect kitty >/dev/null 2>&1; then
@@ -402,6 +418,7 @@ main() {
   setup_volume
   setup_docker
   setup_deploy_user
+  setup_dumps_dir
   setup_network
 
   if ((changes == 0)); then

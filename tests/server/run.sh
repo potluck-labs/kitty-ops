@@ -53,11 +53,13 @@ run_phase firewall-allows-only-ssh
 run_phase no-automatic-reboots
 run_phase volume-is-luks-without-a-key-on-disk
 run_phase users-and-network
+run_phase dumps-dir-on-volume
 run_phase container-logs-go-to-journald
 run_phase power-off
 docker restart "$name" >/dev/null
 run_phase wait-for-boot
 run_phase stays-locked-after-boot
+run_phase dumps-fail-while-locked
 run_phase runbook-unlock
 run_phase services-come-back
 echo "All server setup checks passed."
