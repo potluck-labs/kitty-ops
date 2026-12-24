@@ -1,6 +1,8 @@
 # Smoke checklist
 
-Run it by hand before each release PR into `main`, with the shared test bot against the current `develop` images of `kitty-backend` and `kitty-telegram-bot`. Every step must pass. If one fails, fix it before the release.
+No PR runs this checklist, release PRs included. Its first run is before going to production, in milestone 8.
+
+Run it by hand with the shared test bot against the current `develop` images of `kitty-backend` and `kitty-telegram-bot`. Every step must pass. If one fails, fix it before going to production.
 
 You need:
 

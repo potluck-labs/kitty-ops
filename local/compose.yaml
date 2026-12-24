@@ -1,5 +1,6 @@
-# Both services' develop images on one machine, for a run before a release and for the smoke
-# checklist (docs/smoke-checklist.md). See "Run both services locally" in the README.
+# Both services' develop images on one machine, to try them together. The smoke checklist
+# (docs/smoke-checklist.md) uses it too, first before going to production in milestone 8, never
+# in a PR. See "Run both services locally" in the README.
 #
 # Values come from local/.env, which git ignores. Copy local/.env.example to start it.
 # No service publishes a port (ADR 0006). The bot uses long polling, so it needs none.

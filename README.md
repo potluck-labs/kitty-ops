@@ -4,7 +4,7 @@ Server setup and tooling that both Kitty services share. This repo holds no app 
 
 ## Run both services locally
 
-`local/compose.yaml` runs the `develop` images of `kitty-backend` and `kitty-telegram-bot` on your machine, with Postgres, Redis, and the shared test bot. It publishes no port. Use it before a release and for the [smoke checklist](docs/smoke-checklist.md).
+`local/compose.yaml` runs the `develop` images of `kitty-backend` and `kitty-telegram-bot` on your machine, with Postgres, Redis, and the shared test bot. It publishes no port. Use it to try both services together. The [smoke checklist](docs/smoke-checklist.md) uses it too, but no PR runs that checklist. Its first run is before going to production, in milestone 8.
 
 Set it up once: copy `local/.env.example` to `local/.env` and fill in the values. Git ignores `local/.env`. Never commit a token, a key, or a Telegram id.
 
