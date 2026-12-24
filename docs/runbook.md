@@ -57,10 +57,13 @@ If `kitty-unlock` says Docker is not installed yet, the root disk was reinstalle
 The volume is mounted at `/srv/kitty-data`. Only data that ADR 0010 must keep encrypted goes there:
 
 - the Postgres data directory, at the path the backend's deploy settings name, under `/srv/kitty-data`.
+- `/srv/kitty-data/dumps`, owned by `deploy` with mode `0700`. It holds only the `pg_dump` files the backend deploy takes before it migrates, one dated file per deploy. The backend's deploy settings name this path. Once kitty-ops#8 lands, a timer deletes deploy dumps older than 30 days, so no copy of the data outlives the backups. Nothing else goes in it.
 
 The Postgres data stays encrypted only if the service stacks bind-mount paths under `/srv/kitty-data`. A named Docker volume would land in `/var/lib/docker`, on the unencrypted root disk, so no stack may keep that data in one.
 
-Never copy anything from it to another path on the server. While the volume is not mounted, `/srv/kitty-data` is an empty directory that nobody can write to, not even root, so nothing falls back to the unencrypted root disk.
+No copy of the database goes anywhere else on the server: not `/tmp`, not the `deploy` user's home, not any other path on the root disk. The hourly backup writes no dump file. It streams each dump straight into restic (kitty-ops#8).
+
+Never copy anything from the volume to another path on the server. While the volume is not mounted, `/srv/kitty-data` is an empty directory that nobody can write to, not even root, so nothing falls back to the unencrypted root disk.
 
 ## Reboot on purpose
 
@@ -137,6 +140,7 @@ Steps:
 - The LUKS volume at `/srv/kitty-data`, listed in `/etc/crypttab` and `/etc/fstab` with `noauto`, so nothing unlocks or mounts it at boot, and with no key file.
 - Docker from Ubuntu's packages, starting only while the volume is mounted.
 - The `deploy` user that CI logs in as. It is in the `docker` group, which equals root on this server, and has no sudo.
+- The `dumps` directory on the volume, at `/srv/kitty-data/dumps`, for the backend deploy's dumps. Only `deploy` can use it.
 - The Docker network `kitty`, where the backend and bot stacks meet.
 - `kitty-unlock`, in `/usr/local/sbin`.
 
@@ -206,7 +210,16 @@ Run these after each build from scratch, and before Launch as part of #15. Each 
 
    The last line for each setting must be `Storage=persistent`, `MaxRetentionSec=27day`, and `MaxFileSec=1day`, and Docker's log driver must be `journald`. Once the server has run for 30 days, `sudo journalctl --output short-iso | head -n 1` must show no entry older than 29 days.
 
-7. The volume stays locked after a reboot. Follow [Reboot on purpose](#reboot-on-purpose). Before you unlock, `sudo docker ps` must fail with "Cannot connect to the Docker daemon", and `ls /dev/mapper` must not list `kitty-data`. Then [bring the server back](#bring-the-server-back-after-a-reboot).
+7. The `dumps` directory is on the volume and only `deploy` can use it. On the server:
+
+   ```sh
+   sudo stat -c '%a %U:%G' /srv/kitty-data/dumps
+   findmnt -n -o SOURCE -T /srv/kitty-data/dumps
+   ```
+
+   The first must show `700 deploy:deploy`, and the second `/dev/mapper/kitty-data`.
+
+8. The volume stays locked after a reboot. Follow [Reboot on purpose](#reboot-on-purpose). Before you unlock, `sudo docker ps` must fail with "Cannot connect to the Docker daemon", and `ls /dev/mapper` must not list `kitty-data`. `ls -A /srv/kitty-data` must show nothing, not even `dumps`. Then [bring the server back](#bring-the-server-back-after-a-reboot).
 
 ## Test the script without a server
 
