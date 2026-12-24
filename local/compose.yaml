@@ -14,6 +14,10 @@ x-kitty-owner: &kitty-owner
   POSTGRES_PASSWORD: kitty_owner_local
   POSTGRES_DB: kitty
 
+# migrate and the backend share one image, so the migrations always match the backend that
+# starts after them.
+x-backend-image: &backend-image ghcr.io/potluck-labs/kitty-backend:develop
+
 services:
   postgres:
     # Pinned by digest, so every machine runs the same Postgres.
@@ -29,9 +33,8 @@ services:
       retries: 30
 
   migrate:
-    # The backend's own image, which holds dbmate and its migrations, logging in as kitty_owner,
-    # as the production stack does. The migrations always match the backend that starts next.
-    image: ghcr.io/potluck-labs/kitty-backend:develop
+    # The backend image holds dbmate and its migrations, as in the production stack.
+    image: *backend-image
     environment: *kitty-owner
     # A shell builds the URL from the variables above. $$ keeps Compose from reading them.
     entrypoint: ["/bin/sh", "-c"]
@@ -46,7 +49,7 @@ services:
 
   backend:
     # The image has its own healthcheck on GET /health.
-    image: ghcr.io/potluck-labs/kitty-backend:develop
+    image: *backend-image
     environment:
       DATABASE_URL: postgres://kitty_app:kitty_app_local@postgres:5432/kitty
       TELEGRAM_CHANNEL_API_KEY: ${CHANNEL_API_KEY?Set CHANNEL_API_KEY in local/.env}

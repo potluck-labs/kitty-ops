@@ -40,4 +40,4 @@ Reset the database. This deletes the Postgres volume, so the next start begins e
 docker compose -f local/compose.yaml down -v
 ```
 
-Before the backend starts, the `migrate` service runs the migrations from the same `kitty-backend:develop` image, logging in as `kitty_owner`, as the production stack does.
+Before the backend starts, the `migrate` service runs the migrations from the backend's own `kitty-backend:develop` image, logging in as `kitty_owner`, as the production stack does.
