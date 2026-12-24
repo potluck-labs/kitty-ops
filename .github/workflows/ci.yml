@@ -49,9 +49,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
-      - name: The example env file holds names only
+      - name: Check that the example env file holds names only
         # Any line with a value could be a token, a key, or a Telegram id.
         run: |
           if grep -nvE '^(#.*|[A-Z_]+=)?$' local/.env.example; then
@@ -59,7 +60,7 @@ jobs:
             exit 1
           fi
 
-      - name: The Compose file renders and publishes no port
+      - name: Check that the Compose file renders and publishes no port
         # ADR 0006: no Compose file publishes a port.
         run: |
           docker compose -f local/compose.yaml --env-file local/.env.example config --format json \
