@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Brings Kitty back after a reboot: unlocks the LUKS volume with the
+# passphrase you type, mounts it, and starts Docker, which starts the
+# containers again. server/setup.sh installs this as
+# /usr/local/sbin/kitty-unlock. See docs/runbook.md.
+#
+#   sudo kitty-unlock
+set -euo pipefail
+
+name=kitty-data
+mount_point=/srv/kitty-data
+
+[[ $(id -u) == 0 ]] || {
+  echo "kitty-unlock: run as root: sudo kitty-unlock" >&2
+  exit 1
+}
+
+if [[ ! -b /dev/mapper/$name ]]; then
+  source=$(awk -v n="$name" '$1 == n { print $2 }' /etc/crypttab)
+  [[ -n $source ]] || {
+    echo "kitty-unlock: /etc/crypttab has no $name entry. Run server/setup.sh first." >&2
+    exit 1
+  }
+  case $source in UUID=*) source=/dev/disk/by-uuid/${source#UUID=} ;; esac
+  echo "Type the LUKS passphrase from the shared password manager."
+  cryptsetup open "$source" "$name"
+fi
+
+mountpoint -q "$mount_point" || mount "$mount_point"
+
+# After a reinstall of the root disk, setup.sh stops at the locked volume
+# before it installs Docker.
+if ! systemctl cat docker.service >/dev/null 2>&1; then
+  echo "The volume is unlocked and mounted. Docker is not installed yet: run server/setup.sh again."
+  exit 0
+fi
+systemctl start docker.service
+echo "The volume is unlocked and mounted, and Docker is running."
