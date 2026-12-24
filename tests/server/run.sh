@@ -12,7 +12,8 @@ repo=$(pwd -W 2>/dev/null || pwd)
 image=kitty-ops-setup-test
 name=kitty-ops-setup-test-$$
 
-in_box() { docker exec "$name" bash /kitty-ops/tests/server/checks.sh "$@"; }
+# run_phase PHASE: runs that phase of checks.sh inside the test container.
+run_phase() { docker exec "$name" bash /kitty-ops/tests/server/checks.sh "$@"; }
 
 cleanup() {
   status=$?
@@ -26,7 +27,7 @@ cleanup() {
   fi
   # The LUKS mapping and its loop device live in the host kernel, so
   # close them before the container goes.
-  in_box teardown >/dev/null 2>&1 || true
+  run_phase teardown >/dev/null 2>&1 || true
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker volume rm "$name-docker" "$name-containerd" >/dev/null 2>&1 || true
   exit "$status"
@@ -42,21 +43,21 @@ docker run -d --name "$name" --hostname kitty-test \
   -v "$repo:/kitty-ops:ro" \
   "$image" >/dev/null
 
-in_box wait-for-boot
-in_box prepare
-in_box first-run
-in_box second-run-changes-nothing
-in_box never-formats-a-disk-with-data
-in_box ssh-is-keys-only
-in_box firewall-allows-only-ssh
-in_box no-automatic-reboots
-in_box volume-is-luks-without-a-key-on-disk
-in_box users-and-network
-in_box container-logs-go-to-journald
-in_box power-off
+run_phase wait-for-boot
+run_phase prepare
+run_phase first-run
+run_phase second-run-changes-nothing
+run_phase never-formats-a-disk-with-data
+run_phase ssh-is-keys-only
+run_phase firewall-allows-only-ssh
+run_phase no-automatic-reboots
+run_phase volume-is-luks-without-a-key-on-disk
+run_phase users-and-network
+run_phase container-logs-go-to-journald
+run_phase power-off
 docker restart "$name" >/dev/null
-in_box wait-for-boot
-in_box stays-locked-after-boot
-in_box runbook-unlock
-in_box services-come-back
+run_phase wait-for-boot
+run_phase stays-locked-after-boot
+run_phase runbook-unlock
+run_phase services-come-back
 echo "All server setup checks passed."

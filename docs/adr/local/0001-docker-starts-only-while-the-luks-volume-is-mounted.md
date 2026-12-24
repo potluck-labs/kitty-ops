@@ -9,6 +9,7 @@ The volume mounts at `/srv/kitty-data`, and every path that must be encrypted at
 - A deploy or backup that runs while the server is locked fails at its first Docker command, and Healthchecks.io alerts us.
 - Nothing else can use Docker on this server while the volume is locked.
 - The service repos' deploy settings must put their encrypted paths under `/srv/kitty-data`. That path is shared only by agreement, like the `kitty` network name (ADR 0006).
+- The Postgres data stays encrypted only if the service stacks bind-mount paths under `/srv/kitty-data`. A named Docker volume would land in `/var/lib/docker`, on the unencrypted root disk, so no stack may keep that data in one.
 
 ## Considered Options
 

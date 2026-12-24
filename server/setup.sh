@@ -27,21 +27,38 @@ changed() {
   say "changed: $*"
 }
 
-# put_file PATH MODE OWNER:GROUP < CONTENT
-# Writes the file only if its content, mode or owner differ. Returns 0 if
-# it wrote the file, 1 if the file was already right.
-put_file() {
+# rewrote_file PATH MODE OWNER:GROUP < CONTENT
+# Makes the file hold CONTENT with that mode and owner, and succeeds only
+# if it had to write it, so the caller can reload what reads the file:
+#   if rewrote_file ...; then systemctl reload ...; fi
+# Bash ignores set -e inside a function called as a condition, so each
+# step that can fail stops the script itself.
+rewrote_file() {
   local path=$1 mode=$2 owner=$3 tmp
-  tmp=$(mktemp)
-  cat >"$tmp"
+  tmp=$(mktemp) || die "cannot make a temporary file"
+  cat >"$tmp" || die "cannot buffer the content for $path"
   if [[ -f $path ]] && cmp -s "$tmp" "$path" &&
     [[ $(stat -c '%a %U:%G' "$path") == "$mode $owner" ]]; then
     rm -f "$tmp"
     return 1
   fi
-  install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$tmp" "$path"
+  install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$tmp" "$path" ||
+    die "cannot write $path"
   rm -f "$tmp"
   changed "wrote $path"
+}
+
+# write_file PATH MODE OWNER:GROUP < CONTENT
+# Like rewrote_file, for a file that nothing needs to reload.
+write_file() { rewrote_file "$@" || return 0; }
+
+# Set it after changing a file that systemd reads, such as a unit drop-in
+# or /etc/fstab, then call reload_systemd before relying on the change.
+systemd_reload_needed=0
+reload_systemd() {
+  ((systemd_reload_needed)) || return 0
+  systemctl daemon-reload
+  systemd_reload_needed=0
 }
 
 # --- Config -----------------------------------------------------------
@@ -121,43 +138,48 @@ ensure_user() {
   fi
 }
 
-# authorized_keys NAME KEYS: the file holds exactly KEYS.
-authorized_keys() {
+# set_authorized_keys NAME KEYS: the file holds exactly KEYS.
+set_authorized_keys() {
   local user=$1 keys=$2 home
   home=$(getent passwd "$user" | cut -d: -f6)
   if [[ ! -d $home/.ssh ]]; then
     install -d -m 700 -o "$user" -g "$user" "$home/.ssh"
     changed "created $home/.ssh"
   fi
-  put_file "$home/.ssh/authorized_keys" 600 "$user:$user" <<<"${keys%$'\n'}" || true
+  write_file "$home/.ssh/authorized_keys" 600 "$user:$user" <<<"${keys%$'\n'}"
 }
 
 setup_admins() {
   local user sudoers=""
   for user in "${admins[@]}"; do
     ensure_user "$user" sudo
-    authorized_keys "$user" "${admin_keys[$user]}"
-    # Admins have no password, since SSH takes keys only.
+    set_authorized_keys "$user" "${admin_keys[$user]}"
+    # Admins sudo without a password. They have none to type, since SSH
+    # keys are the only way in, and the deploy user's Docker access
+    # already equals root, so a sudo password would not guard root.
     sudoers+="$user ALL=(ALL:ALL) NOPASSWD: ALL"$'\n'
   done
   local tmp
   tmp=$(mktemp)
   printf '# Managed by kitty-ops server/setup.sh\n%s' "$sudoers" >"$tmp"
   visudo -cqf "$tmp" || die "generated sudoers file is invalid"
-  put_file "$SUDOERS_FILE" 440 root:root <"$tmp" || true
+  write_file "$SUDOERS_FILE" 440 root:root <"$tmp"
   rm -f "$tmp"
 }
 
 setup_ssh() {
   # sshd keeps the first value it reads for each option, and the drop-ins
   # come before the main file, so 00- beats cloud-init's 50- drop-in.
-  if put_file "$SSHD_DROP_IN" 644 root:root <<'EOF'; then
+  if rewrote_file "$SSHD_DROP_IN" 644 root:root <<'EOF'; then
 # Managed by kitty-ops server/setup.sh
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
 PubkeyAuthentication yes
 EOF
+    # sshd -t fails without its runtime directory, which systemd creates
+    # only once ssh.service has run since boot.
+    install -d -m 755 /run/sshd
     sshd -t || die "sshd rejects its config. Fix it before you log out."
     # Ubuntu 24.04 starts sshd from ssh.socket, so ssh.service may not be
     # running yet. If it isn't, the next login reads the new config.
@@ -192,7 +214,7 @@ setup_firewall() {
 setup_unattended_upgrades() {
   # Sorts after Ubuntu's 20auto-upgrades and 50unattended-upgrades, so
   # these values win.
-  put_file /etc/apt/apt.conf.d/52kitty-unattended-upgrades 644 root:root <<'EOF' || true
+  write_file /etc/apt/apt.conf.d/52kitty-unattended-upgrades 644 root:root <<'EOF'
 // Managed by kitty-ops server/setup.sh
 // Install updates every day but never reboot. A reboot locks the LUKS
 // volume and stops Kitty until one of us unlocks it (ADR 0010), so we
@@ -209,19 +231,22 @@ EOF
 
 # --- LUKS volume (ADR 0010) -------------------------------------------
 
-# ensure_line FILE KEY LINE: FILE has LINE as the only line whose first
-# field is KEY.
-ensure_line() {
+# rewrote_line FILE KEY LINE
+# Makes LINE the only line in FILE whose first field is KEY, and succeeds
+# only if it had to rewrite FILE, as rewrote_file does.
+rewrote_line() {
   local file=$1 key=$2 line=$3
   if [[ -f $file ]] && grep -qxF "$line" "$file" &&
     [[ $(awk -v k="$key" '$1 == k' "$file" | wc -l) == 1 ]]; then
     return 1
   fi
   local tmp status=0
-  tmp=$(mktemp)
-  if [[ -f $file ]]; then awk -v k="$key" '$1 != k' "$file" >"$tmp"; fi
+  tmp=$(mktemp) || die "cannot make a temporary file"
+  if [[ -f $file ]]; then
+    awk -v k="$key" '$1 != k' "$file" >"$tmp" || die "cannot read $file"
+  fi
   printf '%s\n' "$line" >>"$tmp"
-  put_file "$file" 644 root:root <"$tmp" || status=$?
+  rewrote_file "$file" 644 root:root <"$tmp" || status=$?
   rm -f "$tmp"
   return "$status"
 }
@@ -256,12 +281,12 @@ setup_volume() {
   fi
   # "none": no key file, so cryptsetup asks for the passphrase. "noauto":
   # nothing unlocks or mounts the volume at boot. One of us does, by hand.
-  local tables=0
-  ensure_line /etc/crypttab "$VOLUME_NAME" \
-    "$VOLUME_NAME $source none luks,noauto" && tables=1
-  ensure_line /etc/fstab "/dev/mapper/$VOLUME_NAME" \
-    "/dev/mapper/$VOLUME_NAME $MOUNT_POINT ext4 noauto,nodev,nosuid 0 0" && tables=1
-  if ((tables)); then systemctl daemon-reload; fi
+  rewrote_line /etc/crypttab "$VOLUME_NAME" \
+    "$VOLUME_NAME $source none luks,noauto" && systemd_reload_needed=1
+  rewrote_line /etc/fstab "/dev/mapper/$VOLUME_NAME" \
+    "/dev/mapper/$VOLUME_NAME $MOUNT_POINT ext4 noauto,nodev,nosuid 0 0" &&
+    systemd_reload_needed=1
+  reload_systemd
 
   if [[ ! -d $MOUNT_POINT ]]; then
     mkdir -p "$MOUNT_POINT"
@@ -275,7 +300,11 @@ setup_volume() {
     changed "made the empty $MOUNT_POINT immutable"
   fi
 
-  put_file /usr/local/sbin/kitty-unlock 755 root:root <"$SCRIPT_DIR/kitty-unlock" || true
+  # kitty-unlock gets its mapping name and mount point from here.
+  local unlock_script
+  unlock_script=$(sed -e "s|@VOLUME_NAME@|$VOLUME_NAME|g" \
+    -e "s|@MOUNT_POINT@|$MOUNT_POINT|g" "$SCRIPT_DIR/kitty-unlock")
+  write_file /usr/local/sbin/kitty-unlock 755 root:root <<<"$unlock_script"
 
   if [[ ! -b /dev/mapper/$VOLUME_NAME ]]; then
     die "the LUKS volume is locked. Unlock it as docs/runbook.md says, then run this script again."
@@ -293,13 +322,14 @@ setup_journald() {
   # logs to the journal instead (daemon.json below), and the journal
   # drops what is older than 30 days. journald deletes a journal file once
   # its newest entry is older than MaxRetentionSec, and starts a new file
-  # each MaxFileSec, so an entry lives at most 28 days + 1 day, plus up to
-  # a day until the next rotation runs that cleanup.
-  if put_file /etc/systemd/journald.conf.d/kitty.conf 644 root:root <<'EOF'; then
+  # each MaxFileSec, so an entry lives at most 27 days + 1 day, plus up to
+  # a day until the next rotation runs that cleanup: 29 days, a day under
+  # the cap.
+  if rewrote_file /etc/systemd/journald.conf.d/kitty.conf 644 root:root <<'EOF'; then
 # Managed by kitty-ops server/setup.sh
 [Journal]
 Storage=persistent
-MaxRetentionSec=28day
+MaxRetentionSec=27day
 MaxFileSec=1day
 EOF
     systemctl restart systemd-journald.service
@@ -307,22 +337,22 @@ EOF
 }
 
 setup_docker() {
-  local units=0 gate
+  local unit drop_in
   # Docker runs Postgres, whose data lives on the LUKS volume, so Docker
   # starts only once one of us has unlocked and mounted it (local ADR
   # 0001). Until then no Kitty container runs, after a reboot too.
-  gate="# Managed by kitty-ops server/setup.sh. See local ADR 0001.
+  drop_in="# Managed by kitty-ops server/setup.sh. See local ADR 0001.
 [Unit]
 ConditionPathIsMountPoint=$MOUNT_POINT"
-  put_file /etc/systemd/system/docker.service.d/kitty-volume.conf 644 root:root \
-    <<<"$gate" && units=1
-  put_file /etc/systemd/system/docker.socket.d/kitty-volume.conf 644 root:root \
-    <<<"$gate" && units=1
-  if ((units)); then systemctl daemon-reload; fi
+  for unit in docker.service docker.socket; do
+    rewrote_file "/etc/systemd/system/$unit.d/kitty-volume.conf" 644 root:root \
+      <<<"$drop_in" && systemd_reload_needed=1
+  done
+  reload_systemd
 
   # No Compose file sets its own logging driver, so this applies to every
   # container.
-  if put_file /etc/docker/daemon.json 644 root:root <<'EOF'; then
+  if rewrote_file /etc/docker/daemon.json 644 root:root <<'EOF'; then
 {
   "log-driver": "journald"
 }
@@ -347,7 +377,7 @@ setup_deploy_user() {
     gpasswd -d deploy sudo >/dev/null
     changed "removed deploy from group sudo"
   fi
-  authorized_keys deploy "$deploy_keys"
+  set_authorized_keys deploy "$deploy_keys"
 }
 
 setup_network() {
