@@ -15,7 +15,7 @@ The server runs Ubuntu 24.04. The Postgres data lives on a LUKS-encrypted volume
 
    Paste the passphrase from the shared password manager entry "Kitty LUKS volume" when it asks. It shows nothing as you type. A wrong passphrase prints "No key available with this passphrase". Run it again.
 
-3. Docker now starts every container that was running before the reboot. Check the backend stack first, then the bot stack. List the stacks and their Compose files:
+3. Docker now starts every container that was running before the reboot, the backend and bot stacks together. The bot may start alongside the backend. It doesn't wait: if the backend doesn't answer yet, the bot logs "The backend gave no usable answer to GET /health", starts anyway, and retries each call to the backend for up to 30 seconds. Still check the backend stack first, then the bot stack. List the stacks and their Compose files:
 
    ```sh
    sudo docker compose ls --all
@@ -38,8 +38,17 @@ The server runs Ubuntu 24.04. The Postgres data lives on a LUKS-encrypted volume
 
    Don't run `docker compose up` here. The deploy sets which image tag runs, and `up` without its settings may start a different one.
 
-4. Do the same for the bot stack once the backend is healthy.
+4. Once the backend is healthy, look at the bot stack the same way, with the bot's name from the list in place of `<backend>`. The bot's image has no healthcheck yet, so it never shows `(healthy)`. Run the `docker ps` command twice, a minute apart: the bot must show `Up` both times, with its time growing, and never `Restarting`. Then check that it reached Telegram. Use the bot's container name from the `docker ps` output:
+
+   ```sh
+   sudo docker logs <bot-container> 2>&1 | grep 'The bot starts polling'
+   ```
+
+   If it shows `Exited`, start it as in step 3. Once kitty-telegram-bot#11 gives the image a healthcheck, wait for `(healthy)` as for the backend instead.
+
 5. Check that the Healthchecks.io check for the backend and the bot turns green again within a few minutes.
+
+Known gap: kitty-ops#7 asks for the backend to start before the bot, but Docker's restart policies bring both stacks back at once when `kitty-unlock` starts Docker, so nothing here enforces that order. The bot's retries cover it.
 
 If `kitty-unlock` says Docker is not installed yet, the root disk was reinstalled. Finish with [Build the server from scratch](#build-the-server-from-scratch), step 4 on.
 
@@ -48,6 +57,8 @@ If `kitty-unlock` says Docker is not installed yet, the root disk was reinstalle
 The volume is mounted at `/srv/kitty-data`. Only data that ADR 0010 must keep encrypted goes there:
 
 - the Postgres data directory, at the path the backend's deploy settings name, under `/srv/kitty-data`.
+
+The Postgres data stays encrypted only if the service stacks bind-mount paths under `/srv/kitty-data`. A named Docker volume would land in `/var/lib/docker`, on the unencrypted root disk, so no stack may keep that data in one.
 
 Never copy anything from it to another path on the server. While the volume is not mounted, `/srv/kitty-data` is an empty directory that nobody can write to, not even root, so nothing falls back to the unencrypted root disk.
 
@@ -114,10 +125,11 @@ Steps:
 
 7. Run the script again. It must print `No changes.`
 8. If the provider's image came with a default user, such as `ubuntu`, remove it once your own login works: `sudo deluser --remove-home ubuntu`.
+9. Run the checks in [Verify the server](#verify-the-server).
 
 ### What the script sets up
 
-- Personal sudo users for the admins in `setup.conf`, who log in with their keys only. They sudo without a password, since they have none.
+- Personal sudo users for the admins in `setup.conf`, who log in with their keys only. They sudo without a password: SSH keys are the only way in, and the `deploy` user's Docker access already equals root.
 - SSH with password login and root login off.
 - `ufw` allowing only port 22 in. Compose files must not publish ports, since Docker-published ports bypass `ufw` (ADR 0006).
 - `unattended-upgrades`, with automatic reboots off.
@@ -131,6 +143,70 @@ Steps:
 ### Change admins or keys
 
 Edit `setup.conf` and run the script again. It rewrites each `authorized_keys` file to match. To remove an admin, delete their lines, run the script, then `sudo deluser --remove-home <name>`.
+
+## Verify the server
+
+Run these on the rehearsal server, and on the real one after each build from scratch. Each says what you must see.
+
+1. Password login fails. From your machine:
+
+   ```sh
+   ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password <you>@<server>
+   ```
+
+   It must say `Permission denied (publickey).` without asking for a password.
+
+2. Root login fails, even with your key. From your machine:
+
+   ```sh
+   ssh root@<server> true
+   ```
+
+   It must say `Permission denied (publickey).`
+
+3. Only port 22 is open. On the server:
+
+   ```sh
+   sudo ufw status verbose
+   ```
+
+   It must show `Status: active`, `Default: deny (incoming), allow (outgoing)`, and only the rules `22/tcp ALLOW IN Anywhere` and `22/tcp (v6) ALLOW IN Anywhere (v6)`. Docker-published ports bypass `ufw`, so also scan every TCP port from your machine:
+
+   ```sh
+   nmap -Pn -p- <server>
+   ```
+
+   Only `22/tcp open ssh` may show. It takes several minutes, since `ufw` drops the other probes without an answer. If the server has an IPv6 address, scan that too, with `nmap -6 -Pn -p- <server-ipv6>`.
+
+4. Automatic reboots are off. On the server:
+
+   ```sh
+   apt-config dump | grep -i Automatic-Reboot
+   systemctl is-enabled unattended-upgrades
+   ```
+
+   The first must show `Unattended-Upgrade::Automatic-Reboot "false";`, and the second `enabled`.
+
+5. The `kitty` network and the `deploy` user exist. On the server:
+
+   ```sh
+   sudo docker network inspect -f '{{.Name}} {{.Driver}}' kitty
+   id deploy
+   sudo -l -U deploy
+   ```
+
+   The first must show `kitty bridge`. `id` must list only the groups `deploy` and `docker`, and `sudo -l` must say `User deploy is not allowed to run sudo`.
+
+6. The journal retention is set. On the server:
+
+   ```sh
+   systemd-analyze cat-config systemd/journald.conf | grep -E '^(Storage|MaxRetentionSec|MaxFileSec)='
+   sudo docker info -f '{{.LoggingDriver}}'
+   ```
+
+   The last line for each setting must be `Storage=persistent`, `MaxRetentionSec=27day`, and `MaxFileSec=1day`, and Docker's log driver must be `journald`. Once the server has run for 30 days, `sudo journalctl --output short-iso | head -n 1` must show no entry older than 29 days.
+
+7. The volume stays locked after a reboot. Follow [Reboot on purpose](#reboot-on-purpose). Before you unlock, `sudo docker ps` must fail with "Cannot connect to the Docker daemon", and `ls /dev/mapper` must not list `kitty-data`. Then [bring the server back](#bring-the-server-back-after-a-reboot).
 
 ## Test the script without a server
 
