@@ -146,7 +146,7 @@ Edit `setup.conf` and run the script again. It rewrites each `authorized_keys` f
 
 ## Verify the server
 
-Run these on the rehearsal server, and on the real one after each build from scratch. Each says what you must see.
+Run these after each build from scratch, and before Launch as part of #15. Each says what you must see.
 
 1. Password login fails. From your machine:
 
