@@ -384,15 +384,19 @@ setup_deploy_user() {
 setup_dumps_dir() {
   # The backend deploy's pg_dump before it migrates goes here and nowhere
   # else, so no copy of the database lands on the unencrypted root disk
-  # (ADR 0010). setup_volume has mounted the volume or stopped the script.
+  # (ADR 0010). setup_volume has mounted the volume or stopped the script,
+  # but check again: this directory must never land on the root disk.
   mountpoint -q "$MOUNT_POINT" || die "$MOUNT_POINT is not mounted"
+  # A symlink could point off the volume, and chown would follow it.
+  [[ ! -L $DUMPS_DIR ]] ||
+    die "$DUMPS_DIR is a symlink. Dumps must stay on the volume. Remove it, then run this script again."
   if [[ ! -d $DUMPS_DIR ]]; then
     install -d -m 700 -o deploy -g deploy "$DUMPS_DIR"
     changed "created $DUMPS_DIR"
   elif [[ $(stat -c '%a %U:%G' "$DUMPS_DIR") != '700 deploy:deploy' ]]; then
     chown deploy:deploy "$DUMPS_DIR"
     chmod 700 "$DUMPS_DIR"
-    changed "made $DUMPS_DIR deploy's alone"
+    changed "set $DUMPS_DIR to mode 700, owned by deploy"
   fi
 }
 

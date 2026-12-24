@@ -54,6 +54,7 @@ run_phase no-automatic-reboots
 run_phase volume-is-luks-without-a-key-on-disk
 run_phase users-and-network
 run_phase dumps-dir-on-volume
+run_phase setup-repairs-dumps-dir
 run_phase container-logs-go-to-journald
 run_phase power-off
 docker restart "$name" >/dev/null

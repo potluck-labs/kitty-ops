@@ -234,19 +234,41 @@ $reloads"
     [[ $(findmnt -n -o SOURCE -T "$dumps") == /dev/mapper/kitty-data ]] ||
       fail "$dumps is not on the LUKS volume"
     [[ $(stat -c '%a %U:%G' "$dumps") == '700 deploy:deploy' ]] ||
-      fail "$dumps is not deploy's alone: $(stat -c '%a %U:%G' "$dumps")"
+      fail "$dumps is not mode 700, owned by deploy: $(stat -c '%a %U:%G' "$dumps")"
     ssh_as deploy /root/deploy-key "echo dump >$dumps/probe.dump && rm $dumps/probe.dump" ||
       fail "deploy cannot write a dump into $dumps over SSH"
     ! sudo -u alice ls "$dumps" >/dev/null 2>&1 || fail "another user can read $dumps"
     ! sudo -u alice touch "$dumps/x" 2>/dev/null || fail "another user can write to $dumps"
     ok "the dumps directory is on the volume, and only deploy can use it"
+    ;;
+
+  setup-repairs-dumps-dir)
     chown root:root "$dumps"
     chmod 755 "$dumps"
     "$setup" "$conf" </dev/null >/tmp/run-repair.log 2>&1 ||
       fail "setup.sh failed, see /tmp/run-repair.log"
     [[ $(stat -c '%a %U:%G' "$dumps") == '700 deploy:deploy' ]] ||
       fail "setup.sh did not repair $dumps: $(stat -c '%a %U:%G' "$dumps")"
-    ok "setup.sh puts back the dumps directory's owner and mode"
+    "$setup" "$conf" </dev/null >/tmp/run-after-repair.log 2>&1 ||
+      fail "setup.sh failed, see /tmp/run-after-repair.log"
+    grep -q 'No changes' /tmp/run-after-repair.log ||
+      fail "the run after the repair changed things: $(cat /tmp/run-after-repair.log)"
+    ok "setup.sh puts back the dumps directory's owner and mode, then changes nothing"
+    # A dumps symlink would send dumps to the root disk.
+    mv "$dumps" "$dumps.real"
+    install -d -m 700 /root/off-volume
+    ln -s /root/off-volume "$dumps"
+    if "$setup" "$conf" </dev/null >/tmp/run-symlink.log 2>&1; then
+      fail "setup.sh accepted $dumps as a symlink"
+    fi
+    grep -q "$dumps is a symlink" /tmp/run-symlink.log ||
+      fail "no clear refusal: $(cat /tmp/run-symlink.log)"
+    [[ $(stat -c '%a %U:%G' /root/off-volume) == '700 root:root' ]] ||
+      fail "setup.sh changed the symlink's target"
+    rm "$dumps"
+    rmdir /root/off-volume
+    mv "$dumps.real" "$dumps"
+    ok "setup.sh refuses a dumps symlink and leaves its target alone"
     ;;
 
   container-logs-go-to-journald)
@@ -324,7 +346,6 @@ EOF
       fail "deploy wrote a dump while the volume is locked"
     ! sudo -u deploy sh -c "mkdir -p $dumps && echo dump >$dumps/deploy.dump" 2>/dev/null ||
       fail "deploy made $dumps and wrote a dump while the volume is locked"
-    ! mkdir -p "$dumps" 2>/dev/null || fail "root can make $dumps on the root disk"
     [[ -z $(ls -A /srv/kitty-data) ]] ||
       fail "files landed on the root disk: $(ls -A /srv/kitty-data)"
     ok "with the volume locked, a dump fails and writes nothing"

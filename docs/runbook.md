@@ -61,7 +61,7 @@ The volume is mounted at `/srv/kitty-data`. Only data that ADR 0010 must keep en
 
 The Postgres data stays encrypted only if the service stacks bind-mount paths under `/srv/kitty-data`. A named Docker volume would land in `/var/lib/docker`, on the unencrypted root disk, so no stack may keep that data in one.
 
-No copy of the database goes anywhere else on the server: not `/tmp`, not the `deploy` user's home, not any other path on the root disk. The hourly backup writes no dump file. It streams each dump straight into restic (kitty-ops#8).
+No copy of the database goes anywhere else on the server: not `/tmp`, not the `deploy` user's home, not any other path on the root disk. Once kitty-ops#8 lands, the hourly backup streams each dump straight into restic and writes no dump file.
 
 Never copy anything from the volume to another path on the server. While the volume is not mounted, `/srv/kitty-data` is an empty directory that nobody can write to, not even root, so nothing falls back to the unencrypted root disk.
 
