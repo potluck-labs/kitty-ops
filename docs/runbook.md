@@ -219,6 +219,15 @@ Run these after each build from scratch, and before Launch as part of #15. Each 
 
    The first must show `700 deploy:deploy`, and the second `/dev/mapper/kitty-data`.
 
+   Once the backend deploy (kitty-backend#13) and the hourly backup (kitty-ops#8) exist, also check that no dump landed on the root disk. Within two hours after a deploy and a backup, on the server:
+
+   ```sh
+   sudo find / -xdev -type f -mmin -120 -not -path '/proc/*' -not -name '*.luks' \
+     -exec grep -lsa -e PGDMP -e 'PostgreSQL database dump' {} +
+   ```
+
+   It must print nothing. `-xdev` stays off the mounted volume, so the dumps in `/srv/kitty-data/dumps` don't show, and `-not -name '*.luks'` skips the encrypted container file of the fallback. `PGDMP` starts every `pg_dump -Fc` file, and the other text heads every plain `pg_dump`.
+
 8. The volume stays locked after a reboot. Follow [Reboot on purpose](#reboot-on-purpose). Before you unlock, `sudo docker ps` must fail with "Cannot connect to the Docker daemon", and `ls /dev/mapper` must not list `kitty-data`. `ls -A /srv/kitty-data` must show nothing, not even `dumps`. Then [bring the server back](#bring-the-server-back-after-a-reboot).
 
 ## Test the script without a server
