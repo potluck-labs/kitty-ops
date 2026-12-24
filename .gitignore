@@ -1,1 +1,4 @@
 node_modules/
+
+# Env files hold tokens and keys, such as the local stack's local/.env.
+.env
