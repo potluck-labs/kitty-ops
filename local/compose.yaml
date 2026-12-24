@@ -6,41 +6,47 @@
 
 name: kitty-local
 
+# Migrations log in as kitty_owner, so Postgres creates it as its first user, a superuser,
+# before any migration has run. The migrations make it own every table. Local passwords only,
+# not secrets.
+x-kitty-owner: &kitty-owner
+  POSTGRES_USER: kitty_owner
+  POSTGRES_PASSWORD: kitty_owner_local
+  POSTGRES_DB: kitty
+
 services:
   postgres:
-    # The same pin as kitty-backend's db/Dockerfile.
+    # Pinned by digest, so every machine runs the same Postgres.
     image: postgres:18.7-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
-    environment:
-      # Migrations log in as kitty_owner, the first user (kitty-backend local ADR 0001).
-      # Local passwords only, not secrets.
-      POSTGRES_USER: kitty_owner
-      POSTGRES_PASSWORD: kitty_owner_local
-      POSTGRES_DB: kitty
+    environment: *kitty-owner
     volumes:
       - postgres-data:/var/lib/postgresql
       - ./postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "kitty_owner", "-d", "kitty"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 2s
       timeout: 3s
       retries: 30
 
   migrate:
     # TEMPORARY, until kitty-ops#13 runs migrations with the backend image. The kitty-backend
-    # image doesn't hold dbmate or the migrations yet, so this builds the pinned dbmate image
-    # (the same pin as kitty-backend's db/Dockerfile) with db/migrations from kitty-backend's
-    # develop branch on GitHub. It rebuilds on each `up`, so it runs develop's latest migrations.
+    # image doesn't hold dbmate or the migrations yet, so this builds a dbmate image, pinned by
+    # digest, with db/migrations from kitty-backend's develop branch on GitHub. It rebuilds on
+    # each `up`, so it runs develop's latest migrations.
     build:
       context: https://github.com/potluck-labs/kitty-backend.git#develop
       dockerfile_inline: |
         FROM amacneil/dbmate:2.39.0@sha256:cf738768465232029c7f74bf0512f8e7d3a50e074ee59dcdc36843b5916b46a4
         COPY db/migrations /db/migrations
     pull_policy: build
+    environment: *kitty-owner
+    # A shell builds the URL from the variables above. $$ keeps Compose from reading them.
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - --url=postgres://kitty_owner:kitty_owner_local@postgres:5432/kitty?sslmode=disable
-      - --migrations-dir=/db/migrations
-      - --no-dump-schema
-      - up
+      - >-
+        exec dbmate --no-dump-schema --migrations-dir=/db/migrations
+        --url="postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$POSTGRES_DB?sslmode=disable"
+        up
     depends_on:
       postgres:
         condition: service_healthy
