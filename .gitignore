@@ -1,1 +1,3 @@
 node_modules/
+# A server's own setup.sh config. See server/setup.conf.example.
+server/setup.conf
