@@ -13,13 +13,25 @@ fail() {
 }
 ok() { echo "ok - $*"; }
 
-# Logs in over real SSH to this box and runs `true`.
+# For every SSH login to this box: never prompt, and trust its host key.
+ssh_options=(-o BatchMode=yes -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5)
+
+# ssh_as USER KEY [COMMAND...]
+# Logs in over real SSH to this box and runs COMMAND, `true` by default.
 ssh_as() {
   local user=$1 key=$2
   shift 2
-  ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 "$@" \
-    "$user@127.0.0.1" true 2>/dev/null
+  ssh -i "$key" "${ssh_options[@]}" "$user@127.0.0.1" "${@:-true}" 2>/dev/null
+}
+
+# Stops Docker, unmounts the volume and closes its mapping, as a shutdown
+# does. The mapping lives in the host's kernel, which this container
+# shares, so a container restart alone would leave it open.
+shut_down_volume() {
+  systemctl stop docker.socket docker.service
+  umount /srv/kitty-data
+  cryptsetup close kitty-data
 }
 
 # Everything a second run must leave alone, apart from file contents,
@@ -144,8 +156,7 @@ $reloads"
       grep -qx "$want" <<<"$effective" || fail "sshd -T lacks '$want'"
     done
     # The login itself fails, so only the methods the server offers count.
-    methods=$(ssh -v -o BatchMode=yes -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no \
+    methods=$(ssh -v "${ssh_options[@]}" -o PubkeyAuthentication=no \
       nobody@127.0.0.1 true 2>&1 | tr -d '\r' |
       grep 'Authentications that can continue' | sort -u || true)
     [[ $methods == *'continue: publickey' ]] ||
@@ -206,9 +217,7 @@ $reloads"
     grep -q 'not allowed to run sudo' <<<"$(sudo -l -U deploy)" ||
       fail "deploy can use sudo"
     ! ssh_as deploy /root/alice-key || fail "an admin key logs in as deploy"
-    out=$(ssh -i /root/deploy-key -o BatchMode=yes -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null deploy@127.0.0.1 \
-      docker network inspect -f '{{.Name}}' kitty 2>/dev/null) ||
+    out=$(ssh_as deploy /root/deploy-key docker network inspect -f '{{.Name}}' kitty) ||
       fail "deploy cannot log in with its key and use Docker"
     [[ $out == kitty ]] || fail "deploy does not see the kitty network: $out"
     ok "deploy logs in with its own key, uses Docker, and has no sudo"
@@ -236,9 +245,8 @@ services:
 networks:
   kitty: { external: true }
 EOF
-    ssh -i /root/deploy-key -o BatchMode=yes -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null deploy@127.0.0.1 \
-      docker compose --project-directory probe up -d --wait --quiet-pull 2>/dev/null ||
+    ssh_as deploy /root/deploy-key \
+      docker compose --project-directory probe up -d --wait --quiet-pull ||
       fail "deploy cannot bring up a Compose stack over SSH"
     grep -qx probe-says-hello <<<"$(journalctl -q -o cat CONTAINER_NAME=probe-probe-1)" ||
       fail "the container's output is not in the journal"
@@ -250,9 +258,10 @@ EOF
     # span (MaxFileSec), plus up to a day until the next daily rotation.
     # That must stay a day under 30, as a margin for clock and timer drift.
     config=$(systemd-analyze cat-config systemd/journald.conf)
-    last() { grep "^$1=" <<<"$config" | tail -n1 | cut -d= -f2; }
-    [[ $(last Storage) == persistent ]] || fail "the journal is not kept on disk"
-    retention=$(last MaxRetentionSec) file_span=$(last MaxFileSec)
+    # The value journald uses: the last one it reads.
+    journald_setting() { grep "^$1=" <<<"$config" | tail -n1 | cut -d= -f2; }
+    [[ $(journald_setting Storage) == persistent ]] || fail "the journal is not kept on disk"
+    retention=$(journald_setting MaxRetentionSec) file_span=$(journald_setting MaxFileSec)
     [[ $retention =~ ^([0-9]+)day$ ]] || fail "MaxRetentionSec is not in days: $retention"
     days=${BASH_REMATCH[1]}
     [[ $file_span == 1day ]] || fail "MaxFileSec is not 1day: $file_span"
@@ -263,11 +272,7 @@ EOF
   power-off)
     [[ -d /srv/kitty-data/probe ]] || fail "the probe's bind mount is not on the volume"
     echo written-before-reboot >/srv/kitty-data/probe/marker
-    # A real reboot clears the kernel's dm-crypt mapping. This container
-    # shares the host's kernel, so close the mapping as a shutdown would.
-    systemctl stop docker.socket docker.service
-    umount /srv/kitty-data
-    cryptsetup close kitty-data
+    shut_down_volume
     ;;
 
   stays-locked-after-boot)
@@ -319,9 +324,9 @@ EOF
   teardown)
     # Leave the mapping alone if prepare found it belonged to someone else.
     [[ -e /root/owns-mapping ]] || exit 0
-    systemctl stop docker.socket docker.service 2>/dev/null || true
-    umount /srv/kitty-data 2>/dev/null || true
-    cryptsetup close kitty-data 2>/dev/null || true
+    # Bash ignores set -e inside a function called before ||, so every
+    # step runs even if an earlier one finds nothing to stop.
+    shut_down_volume 2>/dev/null || true
     ;;
 
   *) fail "unknown phase" ;;
