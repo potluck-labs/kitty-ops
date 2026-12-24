@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# The Kitty server's scheduled jobs. server/setup.sh installs this as
+# /usr/local/sbin/kitty-jobs, and its systemd timers run it. See
+# docs/runbook.md.
+#
+#   kitty-jobs backup         stream both dumps into restic, apply retention
+#   kitty-jobs prune-dumps    delete deploy dumps older than 30 days
+#   kitty-jobs restore-test   restore the latest backup into a throwaway Postgres
+#   kitty-jobs alive          check that the backend and the bot are healthy
+#   kitty-jobs ping CHECK     ping Healthchecks.io: alive, backup, restore-test
+#   kitty-jobs restic ARGS... run restic on the backup repository
+#
+# No job writes a dump or a temporary copy to the root disk (ADR 0010).
+# The dumps stream straight into restic, and every file a job needs or
+# writes, its settings too, lives on the LUKS volume. While the volume is
+# locked, every job fails and writes nothing (local ADR 0002).
+set -euo pipefail
+
+# setup.sh fills in the volume's mapping name, its mount point, and the
+# path of the restic it pins, since Ubuntu's own is too old. It does so as
+# it installs this script, so setup.sh is the one place that sets them.
+# Run the installed copy.
+readonly volume_name='@VOLUME_NAME@'
+readonly mount_point='@MOUNT_POINT@'
+readonly restic='@RESTIC@'
+readonly dumps_dir=$mount_point/dumps
+readonly backup_dir=$mount_point/backup
+readonly config=$backup_dir/kitty-jobs.env
+# One restic host name for every snapshot, so a rebuilt server carries on
+# the same snapshot history and retention.
+readonly restic_host=kitty
+# The restore test's throwaway Postgres: its container, its data directory
+# on the volume, and its superuser, a name no restored role has.
+readonly restore_container=kitty-restore-test
+readonly restore_dir=$backup_dir/restore-test
+readonly restore_user=kitty_restore_test
+
+say() { printf '%s\n' "$*"; }
+die() {
+  printf 'kitty-jobs: %s\n' "$*" >&2
+  exit 1
+}
+
+require_volume() {
+  # Not just `mountpoint`: systemd bind-mounts the mount point onto itself
+  # to make it writable for a job, so something is always mounted there.
+  [[ $(findmnt -n -o SOURCE -T "$mount_point") == "/dev/mapper/$volume_name" ]] ||
+    die "$mount_point is not mounted. Unlock the volume as docs/runbook.md says."
+}
+
+# Reads the settings and secrets from the volume. See
+# server/kitty-jobs.env.example.
+load_config() {
+  require_volume
+  [[ -f $config && ! -L $config ]] ||
+    die "$config is missing. docs/runbook.md says how to write it."
+  [[ $(stat -c '%U %a' "$config") == 'root 600' ]] ||
+    die "$config must be owned by root with mode 600"
+  set -a
+  # shellcheck source=/dev/null
+  source "$config"
+  set +a
+  : "${KITTY_BACKEND_PROJECT:?is not set in $config}"
+  : "${KITTY_BOT_PROJECT:?is not set in $config}"
+  KITTY_BACKEND_SERVICE=${KITTY_BACKEND_SERVICE:-backend}
+  KITTY_POSTGRES_SERVICE=${KITTY_POSTGRES_SERVICE:-postgres}
+  KITTY_BOT_SERVICE=${KITTY_BOT_SERVICE:-bot}
+  KITTY_DB_NAME=${KITTY_DB_NAME:-kitty}
+  KITTY_DB_USER=${KITTY_DB_USER:-kitty_owner}
+  # restic keeps its cache and its temporary files on the volume too.
+  export RESTIC_CACHE_DIR=$backup_dir/cache TMPDIR=$backup_dir/tmp
+  install -d -m 700 "$RESTIC_CACHE_DIR" "$TMPDIR"
+}
+
+run_restic() {
+  local options=()
+  if [[ -n ${KITTY_SFTP_COMMAND:-} ]]; then
+    options+=(-o "sftp.command=$KITTY_SFTP_COMMAND")
+  fi
+  "$restic" "${options[@]}" "$@"
+}
+
+# container_id PROJECT SERVICE: the ID of that Compose service's container.
+container_id() {
+  local ids
+  ids=$(docker ps --all --quiet \
+    --filter "label=com.docker.compose.project=$1" \
+    --filter "label=com.docker.compose.service=$2" \
+    --filter label=com.docker.compose.oneoff=False)
+  [[ -n $ids ]] || die "no container runs the service $2 of the Compose project $1"
+  [[ $ids != *$'\n'* ]] || die "more than one container runs the service $2 of $1"
+  printf '%s\n' "$ids"
+}
+
+# backup_stream NAME COMMAND...: saves what COMMAND prints as the file
+# /NAME in a new snapshot. If COMMAND fails, restic saves no snapshot.
+backup_stream() {
+  local name=$1
+  shift
+  run_restic backup --host "$restic_host" --tag kitty \
+    --stdin-from-command --stdin-filename "$name" -- "$@"
+}
+
+cmd_backup() {
+  load_config
+  local postgres
+  postgres=$(container_id "$KITTY_BACKEND_PROJECT" "$KITTY_POSTGRES_SERVICE")
+  backup_stream kitty.dump docker exec "$postgres" \
+    pg_dump --format=custom --username="$KITTY_DB_USER" --dbname="$KITTY_DB_NAME"
+  backup_stream globals.sql docker exec "$postgres" \
+    pg_dumpall --globals-only --username="$KITTY_DB_USER"
+  run_restic forget --host "$restic_host" --keep-hourly 48 --keep-daily 30 --prune
+}
+
+# psql_in CONTAINER USER DATABASE [PSQL-OPTIONS...]: runs the SQL on stdin
+# in that container's Postgres and prints the rows unaligned.
+psql_in() {
+  local container=$1 user=$2 database=$3
+  shift 3
+  docker exec -i "$container" \
+    psql -X -q -At -v ON_ERROR_STOP=1 -U "$user" -d "$database" "$@"
+}
+
+# row_counts CONTAINER USER DATABASE: "schema.table count" for every table.
+row_counts() {
+  printf '%s\n' "SELECT format('SELECT %L || '' '' || count(*) FROM %I.%I',
+      table_schema || '.' || table_name, table_schema, table_name)
+    FROM information_schema.tables
+    WHERE table_type = 'BASE TABLE'
+      AND table_schema NOT IN ('pg_catalog', 'information_schema')
+    ORDER BY table_schema, table_name
+    \\gexec" | psql_in "$@"
+}
+
+# dump_latest FILE: prints /FILE from the newest snapshot that holds it.
+dump_latest() {
+  run_restic dump --host "$restic_host" --path "/$1" latest "/$1"
+}
+
+remove_restore() {
+  docker rm --force --volumes "$restore_container" >/dev/null 2>&1 || true
+  rm -rf "$restore_dir"
+}
+
+cmd_restore_test() {
+  load_config
+  local live image live_counts newest restored_counts found
+  live=$(container_id "$KITTY_BACKEND_PROJECT" "$KITTY_POSTGRES_SERVICE")
+  # The same Postgres image as the live one, so the dump restores as is.
+  image=$(docker inspect --format '{{.Image}}' "$live")
+  # Count the live rows first, as close to the latest backup as possible.
+  # kitty-restore-test.service takes a fresh backup just before this.
+  live_counts=$(row_counts "$live" "$KITTY_DB_USER" "$KITTY_DB_NAME")
+  # User ids are UUIDv7, which sort by creation time. Until milestone 2
+  # adds Transactions, the newest User shows the backup is up to date.
+  newest=$(psql_in "$live" "$KITTY_DB_USER" "$KITTY_DB_NAME" \
+    <<<'SELECT id FROM users ORDER BY id DESC LIMIT 1')
+
+  # Leftovers of a run that stopped half way, then this run's own.
+  remove_restore
+  trap remove_restore EXIT
+  # Its data stays on the volume, and it logs nowhere, since Postgres logs
+  # the rows of a failed COPY and the journal is on the root disk.
+  install -d -m 700 "$restore_dir"
+  docker run --detach --name "$restore_container" --network none --log-driver none \
+    --env POSTGRES_USER="$restore_user" --env POSTGRES_HOST_AUTH_METHOD=trust \
+    --env PGDATA=/restore --volume "$restore_dir:/restore" "$image" >/dev/null
+  # Until its first start is done, the entrypoint runs a Postgres that
+  # listens on no TCP port, so wait for one that answers on TCP.
+  local tries=0
+  until docker exec "$restore_container" \
+    pg_isready -q -h 127.0.0.1 -U "$restore_user" -d postgres 2>/dev/null; do
+    ((++tries < 60)) || die "the throwaway Postgres did not start"
+    sleep 1
+  done
+
+  dump_latest globals.sql | psql_in "$restore_container" "$restore_user" postgres
+  dump_latest kitty.dump | docker exec -i "$restore_container" \
+    pg_restore --exit-on-error --create -U "$restore_user" -d postgres
+
+  restored_counts=$(row_counts "$restore_container" "$restore_user" "$KITTY_DB_NAME")
+  if [[ $restored_counts != "$live_counts" ]]; then
+    printf 'kitty-jobs: live row counts:\n%s\nkitty-jobs: restored row counts:\n%s\n' \
+      "$live_counts" "$restored_counts" >&2
+  fi
+  if [[ -n $newest ]]; then
+    found=$(psql_in "$restore_container" "$restore_user" "$KITTY_DB_NAME" -v id="$newest" \
+      <<<"SELECT count(*) FROM users WHERE id = :'id'")
+    [[ $found == 1 ]] || die "the newest User $newest is not there"
+  fi
+  [[ $restored_counts == "$live_counts" ]] || die "the restored row counts differ from the live ones"
+  say "The row counts of $(wc -l <<<"$live_counts") tables match the live database."
+  if [[ -n $newest ]]; then
+    say "The newest User $newest is there."
+  else
+    say "The live database has no User yet."
+  fi
+}
+
+# require_healthy PROJECT SERVICE: fails unless that container is healthy.
+require_healthy() {
+  local id status health started
+  id=$(container_id "$1" "$2")
+  read -r status health started < <(docker inspect --format \
+    '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}' \
+    "$id")
+  [[ $status == running ]] || die "$2 of $1 is $status"
+  case $health in
+    healthy) ;;
+    # No healthcheck, as the bot's image has none yet. A container that
+    # crash-loops is up for moments at a time, so a minute up counts as
+    # healthy, as the runbook checks the bot by hand.
+    none)
+      (($(date +%s) - $(date -d "$started" +%s) >= 60)) ||
+        die "$2 of $1 has been up less than a minute"
+      ;;
+    *) die "$2 of $1 is $health" ;;
+  esac
+}
+
+cmd_alive() {
+  load_config
+  require_healthy "$KITTY_BACKEND_PROJECT" "$KITTY_BACKEND_SERVICE"
+  require_healthy "$KITTY_BOT_PROJECT" "$KITTY_BOT_SERVICE"
+}
+
+# The backups keep 30 daily snapshots, so a deploy dump older than 30
+# days would be the oldest copy of the data.
+cmd_prune_dumps() {
+  require_volume
+  [[ -d $dumps_dir && ! -L $dumps_dir ]] ||
+    die "$dumps_dir is missing or a symlink. Run server/setup.sh again."
+  find "$dumps_dir" -mindepth 1 -maxdepth 1 -type f -mmin +$((30 * 24 * 60)) \
+    -print -delete
+}
+
+cmd_ping() {
+  local check=${1:-} url
+  load_config
+  case $check in
+    alive) url=${HC_PING_ALIVE:-} ;;
+    backup) url=${HC_PING_BACKUP:-} ;;
+    restore-test) url=${HC_PING_RESTORE_TEST:-} ;;
+    *) die "usage: kitty-jobs ping alive|backup|restore-test" ;;
+  esac
+  [[ -n $url ]] || die "$config sets no ping URL for $check"
+  curl -fsS --max-time 10 --retry 5 --output /dev/null "$url"
+}
+
+cmd_restic() {
+  load_config
+  run_restic "$@"
+}
+
+main() {
+  [[ $(id -u) == 0 ]] || die "run as root: sudo kitty-jobs $*"
+  local command=${1:-}
+  shift || true
+  case $command in
+    backup) cmd_backup ;;
+    prune-dumps) cmd_prune_dumps ;;
+    restore-test) cmd_restore_test ;;
+    alive) cmd_alive ;;
+    ping) cmd_ping "$@" ;;
+    restic) cmd_restic "$@" ;;
+    *) die "usage: kitty-jobs backup | prune-dumps | restore-test | alive | ping CHECK | restic ARGS..." ;;
+  esac
+}
+
+main "$@"

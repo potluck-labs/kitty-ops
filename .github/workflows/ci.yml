@@ -43,6 +43,30 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --redact --verbose --exit-code 1 \
             --log-opts="--diff-merges=first-parent ${BASE_SHA}..${HEAD_SHA}" .
 
+  local-compose:
+    name: Local Compose file
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Check that the example env file holds names only
+        # Any line with a value could be a token, a key, or a Telegram id.
+        run: |
+          if grep -nvE '^(#.*|[A-Z_]+=)?$' local/.env.example; then
+            echo "local/.env.example must list names with empty values." >&2
+            exit 1
+          fi
+
+      - name: Check that the Compose file renders and publishes no port
+        # ADR 0006: no Compose file publishes a port.
+        run: |
+          docker compose -f local/compose.yaml --env-file local/.env.example config --format json \
+            > "$RUNNER_TEMP/compose.json"
+          jq -e '[.services[] | select(.ports)] | length == 0' "$RUNNER_TEMP/compose.json"
+
   commit-messages:
     name: Commit messages
     runs-on: ubuntu-24.04
@@ -62,3 +86,20 @@ jobs:
 
       - name: Lint the PR's commit messages
         run: npx commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+
+  shellcheck:
+    name: Shell scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # shellcheck comes with the runner image. tests/server/run.sh runs the
+      # setup script for real, but needs privileged containers with
+      # dm-crypt, so it runs on a developer's machine, not here.
+      - name: Run shellcheck
+        run: |
+          shellcheck --version
+          shellcheck server/setup.sh server/kitty-unlock server/kitty-jobs tests/server/*.sh

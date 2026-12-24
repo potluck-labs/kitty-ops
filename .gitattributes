@@ -1,2 +1,5 @@
 # Keep the public privacy notices byte-exact with kitty: LF only, no conversion.
 docs/privacy-notice/** text eol=lf
+# The server scripts and their tests run on Linux: LF on every checkout.
+server/** text eol=lf
+tests/server/** text eol=lf

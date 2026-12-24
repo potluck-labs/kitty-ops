@@ -1,0 +1,26 @@
+# Config for server/setup.sh. Copy it to setup.conf next to setup.sh and
+# fill it in. setup.conf is git-ignored. It holds only public keys and a
+# device path. Never put a server address, password, or passphrase here.
+#
+# One entry per line. Lines starting with # are comments.
+
+# admin NAME PUBLIC-KEY
+# A personal sudo user who logs in with the key. Repeat the line to give
+# one admin more than one key. The script makes each authorized_keys file
+# hold exactly the keys listed here.
+admin alice ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithAlicesPublicKey alice@laptop
+admin bob ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithBobsPublicKey bob@laptop
+
+# deploy PUBLIC-KEY
+# The key CI logs in with as the deploy user. Its private half lives only
+# in the service repos' production GitHub environments.
+deploy ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithTheCiDeployKey kitty-ci
+
+# volume PATH [SIZE]
+# The LUKS volume for the Postgres data (ADR 0010). Use the block storage
+# volume's stable path under /dev/disk/by-id/, not /dev/sdX, which can
+# change between boots:
+volume /dev/disk/by-id/REPLACE-WITH-THE-BLOCK-STORAGE-VOLUME
+# The fallback, with no block storage volume: a container file on the
+# root disk, which the script creates with the given size on its first run.
+# volume /var/lib/kitty-data.luks 10G

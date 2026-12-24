@@ -1,1 +1,6 @@
 node_modules/
+
+# Env files hold tokens and keys, such as the local stack's local/.env.
+.env
+# A server's own setup.sh config. See server/setup.conf.example.
+server/setup.conf

@@ -1,0 +1,86 @@
+# Both services' develop images on one machine, for a run before a release and for the smoke
+# checklist (docs/smoke-checklist.md). See "Run both services locally" in the README.
+#
+# Values come from local/.env, which git ignores. Copy local/.env.example to start it.
+# No service publishes a port (ADR 0006). The bot uses long polling, so it needs none.
+
+name: kitty-local
+
+# Migrations log in as kitty_owner, so Postgres creates it as its first user, a superuser,
+# before any migration has run. The migrations make it own every table. Local passwords only,
+# not secrets.
+x-kitty-owner: &kitty-owner
+  POSTGRES_USER: kitty_owner
+  POSTGRES_PASSWORD: kitty_owner_local
+  POSTGRES_DB: kitty
+
+services:
+  postgres:
+    # Pinned by digest, so every machine runs the same Postgres.
+    image: postgres:18.7-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    environment: *kitty-owner
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    # TEMPORARY, until kitty-ops#13 runs migrations with the backend image. The kitty-backend
+    # image doesn't hold dbmate or the migrations yet, so this builds a dbmate image, pinned by
+    # digest, with db/migrations from kitty-backend's develop branch on GitHub. It rebuilds on
+    # each `up`, so it runs develop's latest migrations.
+    build:
+      context: https://github.com/potluck-labs/kitty-backend.git#develop
+      dockerfile_inline: |
+        FROM amacneil/dbmate:2.39.0@sha256:cf738768465232029c7f74bf0512f8e7d3a50e074ee59dcdc36843b5916b46a4
+        COPY db/migrations /db/migrations
+    pull_policy: build
+    environment: *kitty-owner
+    # A shell builds the URL from the variables above. $$ keeps Compose from reading them.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        exec dbmate --no-dump-schema --migrations-dir=/db/migrations
+        --url="postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$POSTGRES_DB?sslmode=disable"
+        up
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    # The image has its own healthcheck on GET /health.
+    image: ghcr.io/potluck-labs/kitty-backend:develop
+    environment:
+      DATABASE_URL: postgres://kitty_app:kitty_app_local@postgres:5432/kitty
+      TELEGRAM_CHANNEL_API_KEY: ${CHANNEL_API_KEY?Set CHANNEL_API_KEY in local/.env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  redis:
+    # The bot stores nothing in Redis yet. It runs so the stack has its final shape, with
+    # persistence off (ADR 0010).
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+
+  bot:
+    image: ghcr.io/potluck-labs/kitty-telegram-bot:develop
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN?Set TELEGRAM_BOT_TOKEN in local/.env}
+      CHANNEL_API_KEY: ${CHANNEL_API_KEY?Set CHANNEL_API_KEY in local/.env}
+      ALLOWED_USERS: ${ALLOWED_USERS?Set ALLOWED_USERS in local/.env}
+      BACKEND_URL: http://backend:3000
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+volumes:
+  postgres-data:
