@@ -13,6 +13,15 @@ readonly SUDOERS_FILE=/etc/sudoers.d/kitty-admins
 readonly VOLUME_NAME=kitty-data
 readonly MOUNT_POINT=/srv/kitty-data
 readonly DUMPS_DIR=$MOUNT_POINT/dumps
+readonly BACKUP_DIR=$MOUNT_POINT/backup
+# restic 0.17 or later: the backup streams each dump with
+# --stdin-from-command. Update the version and both checksums together,
+# from the release's SHA256SUMS.
+readonly RESTIC_VERSION=0.20.0
+declare -rA RESTIC_SHA256=(
+  [amd64]=0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
+  [arm64]=1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef
+)
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
 
@@ -381,23 +390,31 @@ setup_deploy_user() {
   set_authorized_keys deploy "$deploy_keys"
 }
 
+# ensure_volume_dir PATH MODE OWNER:GROUP
+# Makes PATH a directory on the mounted volume with that mode and owner.
+ensure_volume_dir() {
+  local dir=$1 mode=$2 owner=$3
+  # setup_volume has mounted the volume or stopped the script, but check
+  # again: this directory must never land on the root disk.
+  mountpoint -q "$MOUNT_POINT" || die "$MOUNT_POINT is not mounted"
+  # A symlink could point off the volume, and chown would follow it.
+  [[ ! -L $dir ]] ||
+    die "$dir is a symlink, which could point off the volume. Remove it, then run this script again."
+  if [[ ! -d $dir ]]; then
+    install -d -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$dir"
+    changed "created $dir"
+  elif [[ $(stat -c '%a %U:%G' "$dir") != "$mode $owner" ]]; then
+    chown "$owner" "$dir"
+    chmod "$mode" "$dir"
+    changed "set $dir to mode $mode, owned by $owner"
+  fi
+}
+
 setup_dumps_dir() {
   # The backend deploy's pg_dump before it migrates goes here and nowhere
   # else, so no copy of the database lands on the unencrypted root disk
-  # (ADR 0010). setup_volume has mounted the volume or stopped the script,
-  # but check again: this directory must never land on the root disk.
-  mountpoint -q "$MOUNT_POINT" || die "$MOUNT_POINT is not mounted"
-  # A symlink could point off the volume, and chown would follow it.
-  [[ ! -L $DUMPS_DIR ]] ||
-    die "$DUMPS_DIR is a symlink. Dumps must stay on the volume. Remove it, then run this script again."
-  if [[ ! -d $DUMPS_DIR ]]; then
-    install -d -m 700 -o deploy -g deploy "$DUMPS_DIR"
-    changed "created $DUMPS_DIR"
-  elif [[ $(stat -c '%a %U:%G' "$DUMPS_DIR") != '700 deploy:deploy' ]]; then
-    chown deploy:deploy "$DUMPS_DIR"
-    chmod 700 "$DUMPS_DIR"
-    changed "set $DUMPS_DIR to mode 700, owned by deploy"
-  fi
+  # (ADR 0010).
+  ensure_volume_dir "$DUMPS_DIR" 700 deploy:deploy
 }
 
 setup_network() {
@@ -408,12 +425,147 @@ setup_network() {
   fi
 }
 
+# --- Backups, restore test, Healthchecks.io pings ---------------------
+
+setup_restic() {
+  # Ubuntu 24.04's restic is 0.16, too old for --stdin-from-command.
+  if [[ $(/usr/local/bin/restic version 2>/dev/null) == "restic $RESTIC_VERSION "* ]]; then
+    return
+  fi
+  local arch tmp
+  arch=$(dpkg --print-architecture)
+  [[ -v RESTIC_SHA256[$arch] ]] || die "no restic checksum for the architecture $arch"
+  # The download is the restic program, which holds no data.
+  tmp=$(mktemp -d) || die "cannot make a temporary directory"
+  curl -fsSL -o "$tmp/restic.bz2" \
+    "https://github.com/restic/restic/releases/download/v$RESTIC_VERSION/restic_${RESTIC_VERSION}_linux_$arch.bz2" ||
+    die "cannot download restic $RESTIC_VERSION"
+  sha256sum --check --strict --quiet <<<"${RESTIC_SHA256[$arch]}  $tmp/restic.bz2" ||
+    die "the restic download does not match its checksum"
+  bunzip2 "$tmp/restic.bz2"
+  install -m 755 "$tmp/restic" /usr/local/bin/restic
+  rm -rf "$tmp"
+  changed "installed restic $RESTIC_VERSION"
+}
+
+# The jobs may write only to the volume, so systemd itself stops any dump
+# or temporary copy from landing on the root disk.
+readonly JOB_SANDBOX="ProtectSystem=strict
+ReadWritePaths=$MOUNT_POINT"
+
+# install_unit NAME < CONTENT: writes a systemd unit of kitty-ops.
+install_unit() {
+  rewrote_file "/etc/systemd/system/$1" 644 root:root && systemd_reload_needed=1
+  return 0
+}
+
+setup_jobs() {
+  setup_restic
+  # The jobs' settings, secrets, restic cache, and temporary files.
+  ensure_volume_dir "$BACKUP_DIR" 700 root:root
+  local jobs_script
+  # kitty-jobs gets its mapping name and mount point from here.
+  jobs_script=$(sed -e "s|@VOLUME_NAME@|$VOLUME_NAME|g" \
+    -e "s|@MOUNT_POINT@|$MOUNT_POINT|g" "$SCRIPT_DIR/kitty-jobs")
+  write_file /usr/local/sbin/kitty-jobs 755 root:root <<<"$jobs_script"
+
+  # Each service pings Healthchecks.io as its last step, so a failed step
+  # sends no ping, and the missing ping is the alert.
+  install_unit kitty-backup.service <<EOF
+# Managed by kitty-ops server/setup.sh
+[Unit]
+Description=Back up the Kitty database to restic, delete old deploy dumps, then ping Healthchecks.io
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kitty-jobs backup
+ExecStart=/usr/local/sbin/kitty-jobs prune-dumps
+ExecStart=/usr/local/sbin/kitty-jobs ping backup
+TimeoutStartSec=45min
+$JOB_SANDBOX
+EOF
+  install_unit kitty-backup.timer <<'EOF'
+# Managed by kitty-ops server/setup.sh
+[Unit]
+Description=Back up the Kitty database every hour
+
+[Timer]
+OnCalendar=hourly
+
+[Install]
+WantedBy=timers.target
+EOF
+  install_unit kitty-restore-test.service <<EOF
+# Managed by kitty-ops server/setup.sh
+[Unit]
+Description=Restore the latest Kitty backup into a throwaway Postgres and check it
+# A fresh backup first, so the live row counts can match the restored ones.
+Requires=kitty-backup.service
+After=kitty-backup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kitty-jobs restore-test
+ExecStart=/usr/local/sbin/kitty-jobs ping restore-test
+TimeoutStartSec=2h
+$JOB_SANDBOX
+EOF
+  install_unit kitty-restore-test.timer <<'EOF'
+# Managed by kitty-ops server/setup.sh
+[Unit]
+Description=Test the Kitty backup restore every week
+
+[Timer]
+OnCalendar=Sun 03:30
+
+[Install]
+WantedBy=timers.target
+EOF
+  install_unit kitty-alive.service <<EOF
+# Managed by kitty-ops server/setup.sh
+[Unit]
+Description=Ping Healthchecks.io if the Kitty backend and bot are healthy
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kitty-jobs alive
+ExecStart=/usr/local/sbin/kitty-jobs ping alive
+TimeoutStartSec=50s
+$JOB_SANDBOX
+EOF
+  install_unit kitty-alive.timer <<'EOF'
+# Managed by kitty-ops server/setup.sh
+[Unit]
+Description=Check the Kitty backend and bot every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF
+  reload_systemd
+
+  local timer
+  for timer in kitty-backup.timer kitty-restore-test.timer kitty-alive.timer; do
+    if ! systemctl is-enabled --quiet "$timer"; then
+      systemctl enable --quiet "$timer"
+      changed "enabled $timer"
+    fi
+    if ! systemctl is-active --quiet "$timer"; then
+      systemctl start "$timer"
+      changed "started $timer"
+    fi
+  done
+}
+
 main() {
   [[ $(id -u) == 0 ]] || die "run as root: sudo $0 $*"
   [[ $# == 1 ]] || die "usage: sudo $0 setup.conf"
   read_config "$1"
 
-  ensure_packages ufw unattended-upgrades cryptsetup
+  ensure_packages ufw unattended-upgrades cryptsetup curl bzip2
   setup_admins
   setup_ssh
   setup_firewall
@@ -424,6 +576,7 @@ main() {
   setup_deploy_user
   setup_dumps_dir
   setup_network
+  setup_jobs
 
   if ((changes == 0)); then
     say "No changes."

@@ -7,6 +7,10 @@ setup=/kitty-ops/server/setup.sh
 conf=/root/setup.conf
 passphrase=/root/test-passphrase
 dumps=/srv/kitty-data/dumps
+backup_dir=/srv/kitty-data/backup
+jobs_env=$backup_dir/kitty-jobs.env
+# The fake Healthchecks.io logs one line per ping: the check's name.
+pings=/root/pings.log
 
 fail() {
   echo "FAIL [$phase]: $*" >&2
@@ -41,7 +45,8 @@ snapshot() {
   getent passwd
   getent group
   for unit in ssh.service ssh.socket docker.service containerd.service \
-    systemd-journald.service; do
+    systemd-journald.service kitty-backup.timer kitty-restore-test.timer \
+    kitty-alive.timer; do
     systemctl show -p Id -p InvocationID -p ExecMainPID "$unit"
   done
   if command -v ufw >/dev/null; then ufw status verbose; fi
@@ -54,6 +59,35 @@ snapshot() {
   findmnt -n -o SOURCE,TARGET,OPTIONS /srv/kitty-data || true
   # A chmod or chown changes no modification time, so list them here.
   stat -c '%n %a %U:%G' "$dumps" 2>&1 || true
+}
+
+# pings_of CHECK: how many pings the fake Healthchecks.io got for CHECK.
+pings_of() {
+  local count
+  count=$(grep -cx "$1" "$pings" 2>/dev/null) || true
+  echo "${count:-0}"
+}
+
+# snapshot_count FILE: how many restic snapshots hold /FILE.
+snapshot_count() {
+  kitty-jobs restic snapshots --json --host kitty --path "/$1" |
+    python3 -c 'import json, sys; print(len(json.load(sys.stdin)))'
+}
+
+# job_log UNIT: the last lines a job wrote, for a failure message.
+job_log() { journalctl -q -o cat -n 15 -u "$1"; }
+
+# The runbook's search for dump files on the root disk, Verify the
+# server step 7, limited to files newer than FILE.
+dump_files_newer_than() {
+  find / -xdev -type f -newer "$1" -not -path '/proc/*' -not -name '*.luks' \
+    -exec grep -lsa -e PGDMP -e 'PostgreSQL database dump' {} + || true
+}
+
+# sql DATABASE: runs the SQL on stdin in the stand-in backend's Postgres.
+sql() {
+  docker exec -i kitty-backend-postgres-1 \
+    psql -X -q -At -v ON_ERROR_STOP=1 -U kitty_owner -d "$1"
 }
 
 phase=${1:?usage: checks.sh <phase>}
@@ -87,7 +121,7 @@ this test may be going, or an earlier one left it behind."
 admin alice $(cat /root/alice-key.pub)
 admin bob $(cat /root/bob-key.pub)
 deploy $(cat /root/deploy-key.pub)
-volume /var/lib/kitty-data.luks 64M
+volume /var/lib/kitty-data.luks 256M
 EOF
     ssh_as root /root/alice-key || fail "root cannot log in before setup"
     ok "root logs in with a key before setup, as on a provider image"
@@ -131,7 +165,9 @@ EOF
     [[ -z $changed ]] || fail "the second run modified files:
 $changed"
     reloads=$(journalctl -q -o cat _PID=1 --since "@$(stat -c %Y /tmp/marker)" |
-      grep -E 'Reload|Start|Stop' || true)
+      grep -E 'Reload|Start|Stop' |
+      # The timers start their own jobs, such as the per-minute check.
+      grep -vE 'kitty-(backup|restore-test|alive)\.service' || true)
     [[ -z $reloads ]] || fail "the second run started, stopped or reloaded units:
 $reloads"
     grep -q 'No changes' /tmp/run-2.log || fail "the second run did not report 'No changes'"
@@ -271,6 +307,307 @@ $reloads"
     ok "setup.sh refuses a dumps symlink and leaves its target alone"
     ;;
 
+  jobs-are-scheduled)
+    for timer in kitty-backup.timer kitty-restore-test.timer kitty-alive.timer; do
+      systemctl is-enabled --quiet "$timer" || fail "$timer is not enabled"
+      systemctl is-active --quiet "$timer" || fail "$timer is not running"
+    done
+    [[ $(systemctl show -p TimersCalendar --value kitty-backup.timer) == *'OnCalendar=*-*-* *:00:00'* ]] ||
+      fail "the backup does not run every hour: $(systemctl show -p TimersCalendar kitty-backup.timer)"
+    [[ $(systemctl show -p TimersCalendar --value kitty-restore-test.timer) == *'OnCalendar=Sun *-*-* 03:30:00'* ]] ||
+      fail "the restore test does not run every week"
+    [[ $(systemctl show -p TimersCalendar --value kitty-alive.timer) == *'OnCalendar=*-*-* *:*:00'* ]] ||
+      fail "the alive check does not run every minute"
+    ok "the hourly backup, the weekly restore test and the per-minute check are scheduled"
+    version=$(restic version)
+    if ! [[ $version =~ ^restic\ 0\.([0-9]+)\. ]] || ((BASH_REMATCH[1] < 17)); then
+      fail "restic is older than 0.17, which --stdin-from-command needs: $version"
+    fi
+    ok "$version is installed"
+    # From here on, only this test starts the backup and the restore
+    # test, so the counts below hold. The reboot below starts them again.
+    systemctl stop kitty-backup.timer kitty-restore-test.timer
+    ;;
+
+  backup-stand-ins)
+    # Healthchecks.io: a local server that logs each ping.
+    systemd-run --quiet --unit=fake-healthchecks \
+      python3 /kitty-ops/tests/server/fake-healthchecks.py 8099 "$pings"
+    # The backup provider: an SFTP account on this box, reached with a key,
+    # as a storage box would be.
+    useradd --create-home --shell /bin/bash backup-provider
+    ssh-keygen -q -t ed25519 -N '' -C provider-test -f /root/provider-key
+    install -d -m 700 -o backup-provider -g backup-provider /home/backup-provider/.ssh
+    install -m 600 -o backup-provider -g backup-provider /root/provider-key.pub \
+      /home/backup-provider/.ssh/authorized_keys
+    [[ -d $backup_dir ]] || fail "$backup_dir does not exist"
+    install -m 600 /root/provider-key "$backup_dir/provider-key"
+    # As the runbook says to write it, from server/kitty-jobs.env.example.
+    restic_password=$(head -c 24 /dev/urandom | base64)
+    install -m 600 /dev/null "$jobs_env"
+    cat >"$jobs_env" <<EOF
+RESTIC_REPOSITORY='sftp:backup-provider@127.0.0.1:/home/backup-provider/repo'
+RESTIC_PASSWORD='$restic_password'
+KITTY_SFTP_COMMAND='ssh -i $backup_dir/provider-key -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR backup-provider@127.0.0.1 -s sftp'
+KITTY_BACKEND_PROJECT='kitty-backend'
+KITTY_BOT_PROJECT='kitty-telegram-bot'
+HC_PING_ALIVE='http://127.0.0.1:8099/alive'
+HC_PING_BACKUP='http://127.0.0.1:8099/backup'
+HC_PING_RESTORE_TEST='http://127.0.0.1:8099/restore-test'
+EOF
+    kitty-jobs restic init >/tmp/restic-init.log 2>&1 ||
+      fail "restic init failed: $(cat /tmp/restic-init.log)"
+    ok "a test restic repository lives with the stand-in backup provider"
+
+    # The backend and bot stacks, which deploy brings up over SSH as CI
+    # will. Postgres keeps its data on the volume, as the backend's does.
+    install -d -o deploy -g deploy /home/deploy/kitty-backend /home/deploy/kitty-telegram-bot
+    cat >/home/deploy/kitty-backend/compose.yaml <<'EOF'
+services:
+  postgres:
+    image: postgres:18.7-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    restart: unless-stopped
+    environment: { POSTGRES_USER: kitty_owner, POSTGRES_PASSWORD: test-only, POSTGRES_DB: kitty }
+    volumes: [/srv/kitty-data/postgres:/var/lib/postgresql]
+    healthcheck: { test: [CMD, pg_isready, -U, kitty_owner, -d, kitty], interval: 2s }
+    networks: [kitty]
+  backend:
+    image: busybox:1.37
+    restart: unless-stopped
+    command: sleep 100000
+    healthcheck: { test: [CMD, "true"], interval: 2s }
+    depends_on: { postgres: { condition: service_healthy } }
+    networks: [kitty]
+networks:
+  kitty: { external: true }
+EOF
+    # The bot's image has no healthcheck yet, so neither has its stand-in.
+    cat >/home/deploy/kitty-telegram-bot/compose.yaml <<'EOF'
+services:
+  bot:
+    image: busybox:1.37
+    restart: unless-stopped
+    command: sleep 100000
+    networks: [kitty]
+networks:
+  kitty: { external: true }
+EOF
+    for stack in kitty-backend kitty-telegram-bot; do
+      ssh_as deploy /root/deploy-key \
+        docker compose --project-directory "$stack" up -d --wait --quiet-pull ||
+        fail "deploy cannot bring up the $stack stand-in"
+    done
+    sql kitty <<'EOF' || fail "cannot load the test data"
+CREATE ROLE kitty_app LOGIN;
+CREATE TABLE users (id uuid PRIMARY KEY DEFAULT uuidv7(), time_zone text NOT NULL DEFAULT 'Europe/Berlin');
+CREATE TABLE groups (id uuid PRIMARY KEY DEFAULT uuidv7(), name text NOT NULL);
+GRANT SELECT, INSERT ON users, groups TO kitty_app;
+INSERT INTO users DEFAULT VALUES;
+INSERT INTO users DEFAULT VALUES;
+INSERT INTO users DEFAULT VALUES;
+INSERT INTO groups (name) VALUES ('Flat'), ('Trip');
+EOF
+    ok "the stand-in backend and bot stacks run, with test data in Postgres"
+    ;;
+
+  hourly-backup-lands)
+    before=$(pings_of backup)
+    touch /tmp/before-backup
+    sleep 1
+    systemctl start kitty-backup.service ||
+      fail "the backup failed:
+$(job_log kitty-backup.service)"
+    [[ $(snapshot_count kitty.dump) == 1 ]] || fail "no snapshot holds /kitty.dump"
+    [[ $(snapshot_count globals.sql) == 1 ]] || fail "no snapshot holds /globals.sql"
+    [[ $(kitty-jobs restic dump --host kitty --path /kitty.dump latest /kitty.dump |
+      head -c 5) == PGDMP ]] || fail "/kitty.dump is not a pg_dump -Fc file"
+    grep -q '^CREATE ROLE kitty_app;' < <(
+      kitty-jobs restic dump --host kitty --path /globals.sql latest /globals.sql
+    ) || fail "/globals.sql lacks the roles"
+    ok "an hourly backup lands both dumps in the restic repository"
+    [[ $(pings_of backup) == $((before + 1)) ]] ||
+      fail "the backup sent $(($(pings_of backup) - before)) pings, not 1"
+    ok "the backup pings Healthchecks.io"
+    found=$(dump_files_newer_than /tmp/before-backup)
+    [[ -z $found ]] || fail "the backup left dump files on the root disk: $found"
+    [[ -z $(ls -A "$backup_dir/tmp") ]] || fail "the backup left temporary files on the volume"
+    ok "the backup writes no dump file on the server"
+    ;;
+
+  failed-dump-saves-nothing)
+    cp "$jobs_env" /root/kitty-jobs.env.good
+    # The last value wins, so pg_dump asks for a database that isn't there.
+    echo "KITTY_DB_NAME='no_such_database'" >>"$jobs_env"
+    snapshots_before=$(snapshot_count kitty.dump) before=$(pings_of backup)
+    touch /tmp/before-failed-backup
+    sleep 1
+    if systemctl start kitty-backup.service; then
+      fail "the backup succeeded although pg_dump failed"
+    fi
+    install -m 600 /root/kitty-jobs.env.good "$jobs_env"
+    grep -q 'no_such_database' <<<"$(job_log kitty-backup.service)" ||
+      fail "the backup's log does not say pg_dump failed:
+$(job_log kitty-backup.service)"
+    [[ $(snapshot_count kitty.dump) == "$snapshots_before" ]] ||
+      fail "restic saved a snapshot of the failed dump"
+    [[ $(pings_of backup) == "$before" ]] || fail "the failed backup pinged Healthchecks.io"
+    found=$(dump_files_newer_than /tmp/before-failed-backup)
+    [[ -z $found ]] || fail "the failed backup left dump files: $found"
+    ok "a dump command that fails leaves no new snapshot and sends no ping"
+    ;;
+
+  deploy-dumps-pruned)
+    # As the backend deploy leaves them, one dated file per deploy.
+    sudo -u deploy touch -d '31 days ago' "$dumps/kitty-31-days.dump"
+    sudo -u deploy touch -d '29 days ago' "$dumps/kitty-29-days.dump"
+    systemctl start kitty-backup.service ||
+      fail "the backup failed:
+$(job_log kitty-backup.service)"
+    [[ ! -e $dumps/kitty-31-days.dump ]] || fail "a deploy dump older than 30 days is still there"
+    [[ -e $dumps/kitty-29-days.dump ]] || fail "a deploy dump younger than 30 days was deleted"
+    rm "$dumps/kitty-29-days.dump"
+    ok "the hourly backup deletes deploy dumps older than 30 days"
+    ;;
+
+  retention-policy)
+    # Older snapshots, as earlier hourly backups would have left them: one
+    # in the middle of each of the 47 hours before this one, and one at
+    # noon on each of the days 5 to 40 ago. All count back from one fixed
+    # time, so no two share an hour. Each gets a tag, so the check can
+    # name it.
+    now=$(date +%s)
+    for hours in $(seq 47); do
+      printf x | kitty-jobs restic backup --quiet --host kitty --tag "hour-$hours" \
+        --stdin --stdin-filename kitty.dump \
+        --time "$(date -d "@$(((now / 3600 - hours) * 3600 + 1800))" '+%F %T')"
+    done
+    # Seconds since the epoch, since date reads "12:00 -5 days" as a time
+    # zone. The server runs on UTC.
+    for days in $(seq 5 40); do
+      printf x | kitty-jobs restic backup --quiet --host kitty --tag "day-$days" \
+        --stdin --stdin-filename kitty.dump \
+        --time "$(date -d "@$(((now / 86400 - days) * 86400 + 43200))" '+%F %T')"
+    done
+    systemctl start kitty-backup.service ||
+      fail "the backup failed:
+$(job_log kitty-backup.service)"
+    kept=" $(kitty-jobs restic snapshots --json --host kitty --path /kitty.dump |
+      python3 -c 'import json, sys
+print(" ".join(t for s in json.load(sys.stdin) for t in s.get("tags") or []))') "
+    # The 48 hourly snapshots: the new backup and the hours before it. The
+    # earlier phases' backups may fall in the hour before this one, and the
+    # new one in the hour after, so count from 2 hours back to 46.
+    for hours in $(seq 2 46); do
+      [[ $kept == *" hour-$hours "* ]] || fail "the snapshot from $hours hours ago is gone"
+    done
+    # The 30 daily snapshots: today, the two or three days the hourly ones
+    # cover, maybe one more if this test crossed midnight, then the noon
+    # snapshots, which so reach back to day 29 at least and day 32 at most.
+    for days in $(seq 5 29); do
+      [[ $kept == *" day-$days "* ]] || fail "the daily snapshot from $days days ago is gone"
+    done
+    for days in $(seq 33 40); do
+      [[ $kept != *" day-$days "* ]] || fail "the daily snapshot from $days days ago is still there"
+    done
+    removable=$(kitty-jobs restic forget --dry-run --json --host kitty \
+      --keep-hourly 48 --keep-daily 30 |
+      python3 -c 'import json, sys
+print(sum(len(g.get("remove") or []) for g in json.load(sys.stdin)))')
+    [[ $removable == 0 ]] || fail "$removable snapshots outlive the retention policy"
+    ok "restic keeps 48 hourly and 30 daily snapshots, and prunes the rest"
+    ;;
+
+  restore-test-passes)
+    restores=$(pings_of restore-test) backups=$(pings_of backup)
+    volumes_before=$(docker volume ls --quiet | sort)
+    touch /tmp/before-restore-test
+    sleep 1
+    systemctl start kitty-restore-test.service ||
+      fail "the restore test failed:
+$(job_log kitty-restore-test.service)"
+    [[ $(pings_of backup) == $((backups + 1)) ]] || fail "the restore test took no fresh backup first"
+    newest=$(sql kitty <<<'SELECT id FROM users ORDER BY id DESC LIMIT 1')
+    log=$(journalctl -q -o cat -u kitty-restore-test.service \
+      --since "@$(stat -c %Y /tmp/before-restore-test)")
+    grep -q "row counts of 2 tables match" <<<"$log" ||
+      fail "the restore test did not compare the row counts:
+$log"
+    grep -q "newest User $newest is there" <<<"$log" ||
+      fail "the restore test did not find the newest User $newest:
+$log"
+    ok "the restore test restores the latest dump, and checks the counts and the newest User"
+    [[ $(pings_of restore-test) == $((restores + 1)) ]] ||
+      fail "the restore test did not ping Healthchecks.io"
+    ok "the restore test pings Healthchecks.io"
+    [[ -z $(docker ps --all --quiet --filter name=kitty-restore-test) ]] ||
+      fail "the throwaway Postgres container is still there"
+    [[ $(docker volume ls --quiet | sort) == "$volumes_before" ]] ||
+      fail "the restore test left Docker volumes behind"
+    [[ ! -e $backup_dir/restore-test ]] || fail "the restored data is still on the volume"
+    found=$(dump_files_newer_than /tmp/before-restore-test)
+    [[ -z $found ]] || fail "the restore test left dump files on the root disk: $found"
+    ok "the restore test removes its container and data afterwards"
+    ;;
+
+  restore-test-catches-a-bad-restore)
+    # A User who signs up after the latest backup: the restore misses
+    # them, as it would miss data a broken backup dropped.
+    missing=$(sql kitty <<<'INSERT INTO users DEFAULT VALUES RETURNING id')
+    if kitty-jobs restore-test >/tmp/bad-restore.log 2>&1; then
+      fail "the restore test passed without the newest User"
+    fi
+    grep -q 'public.users' /tmp/bad-restore.log ||
+      fail "the restore test did not name the table whose count differs:
+$(cat /tmp/bad-restore.log)"
+    grep -q "newest User $missing is not there" /tmp/bad-restore.log ||
+      fail "the restore test did not report the missing User:
+$(cat /tmp/bad-restore.log)"
+    [[ -z $(docker ps --all --quiet --filter name=kitty-restore-test) ]] ||
+      fail "a failed restore test left its container behind"
+    [[ ! -e $backup_dir/restore-test ]] || fail "a failed restore test left its data behind"
+    ok "the restore test fails, and cleans up, when the restore misses data"
+    ;;
+
+  alive-pings-while-healthy)
+    before=$(pings_of alive)
+    # The timer runs the check each minute. The bot's stand-in has no
+    # healthcheck, so the check also waits until it has been up a minute.
+    for _ in $(seq 140); do
+      (($(pings_of alive) > before)) && break
+      sleep 1
+    done
+    (($(pings_of alive) > before)) || fail "no per-minute ping in 140 seconds:
+$(job_log kitty-alive.service)"
+    ok "while the backend and the bot are healthy, Healthchecks.io gets a ping every minute"
+    ;;
+
+  alive-stops-when-a-service-stops)
+    docker stop kitty-backend-backend-1 >/dev/null
+    before=$(pings_of alive)
+    sleep 70
+    [[ $(pings_of alive) == "$before" ]] || fail "the ping went on with the backend stopped"
+    grep -q 'backend of kitty-backend is exited' <<<"$(job_log kitty-alive.service)" ||
+      fail "the check does not say the backend stopped:
+$(job_log kitty-alive.service)"
+    ok "stopping the backend container stops the per-minute ping"
+    docker start kitty-backend-backend-1 >/dev/null
+    for _ in $(seq 30); do
+      systemctl start kitty-alive.service 2>/dev/null && break
+      sleep 1
+    done
+    (($(pings_of alive) > before)) || fail "the ping did not come back with the backend"
+    # A bot that crash-loops is up for moments at a time. Without a
+    # healthcheck, only a minute up counts as healthy.
+    docker restart kitty-telegram-bot-bot-1 >/dev/null
+    if systemctl start kitty-alive.service 2>/dev/null; then
+      fail "the check passed for a bot that started moments ago"
+    fi
+    grep -q 'bot of kitty-telegram-bot has been up less than a minute' <<<"$(job_log kitty-alive.service)" ||
+      fail "the check does not say the bot just started:
+$(job_log kitty-alive.service)"
+    ok "a bot without a healthcheck counts as healthy only after a minute up"
+    ;;
+
   container-logs-go-to-journald)
     [[ $(docker info -f '{{.LoggingDriver}}') == journald ]] ||
       fail "Docker's default log driver is not journald"
@@ -351,6 +688,30 @@ EOF
     ok "with the volume locked, a dump fails and writes nothing"
     ;;
 
+  jobs-fail-while-locked)
+    # The fake Healthchecks.io went with the reboot. Bring it back, so a
+    # ping would land if a job sent one.
+    systemd-run --quiet --unit=fake-healthchecks \
+      python3 /kitty-ops/tests/server/fake-healthchecks.py 8099 "$pings"
+    before=$(grep -c . "$pings")
+    touch /tmp/before-locked-jobs
+    sleep 1
+    for job in kitty-backup kitty-restore-test kitty-alive; do
+      if systemctl start "$job.service" 2>/dev/null; then
+        fail "$job succeeded with the volume locked"
+      fi
+    done
+    grep -q '/srv/kitty-data is not mounted' <<<"$(job_log kitty-backup.service)" ||
+      fail "the backup does not say the volume is not mounted:
+$(job_log kitty-backup.service)"
+    [[ $(grep -c . "$pings") == "$before" ]] || fail "a job pinged with the volume locked"
+    [[ -z $(ls -A /srv/kitty-data) ]] ||
+      fail "files landed on the root disk: $(ls -A /srv/kitty-data)"
+    found=$(dump_files_newer_than /tmp/before-locked-jobs)
+    [[ -z $found ]] || fail "a job left dump files on the root disk: $found"
+    ok "with the volume locked, the backup, the restore test and the check fail, write nothing, and send no ping"
+    ;;
+
   runbook-unlock)
     # The runbook's unlock step, with the passphrase on stdin.
     kitty-unlock <"$passphrase" >/tmp/unlock.log 2>&1 ||
@@ -376,6 +737,23 @@ EOF
     [[ $(grep -cx probe-says-hello < <(journalctl -q -o cat CONTAINER_NAME=probe-probe-1)) == 2 ]] ||
       fail "the journal does not hold the probe's output from both boots"
     ok "containers come back healthy once the volume is unlocked"
+    ;;
+
+  jobs-come-back)
+    before=$(pings_of alive)
+    for _ in $(seq 140); do
+      (($(pings_of alive) > before)) && break
+      sleep 1
+    done
+    (($(pings_of alive) > before)) || fail "no per-minute ping after the unlock:
+$(job_log kitty-alive.service)"
+    ok "after the unlock, the per-minute ping comes back"
+    before=$(pings_of backup)
+    systemctl start kitty-backup.service ||
+      fail "the backup failed after the unlock:
+$(job_log kitty-backup.service)"
+    [[ $(pings_of backup) == $((before + 1)) ]] || fail "the backup did not ping after the unlock"
+    ok "after the unlock, the backup works again"
     ;;
 
   teardown)

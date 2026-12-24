@@ -55,12 +55,24 @@ run_phase volume-is-luks-without-a-key-on-disk
 run_phase users-and-network
 run_phase dumps-dir-on-volume
 run_phase setup-repairs-dumps-dir
+run_phase jobs-are-scheduled
+run_phase backup-stand-ins
+run_phase hourly-backup-lands
+run_phase failed-dump-saves-nothing
+run_phase deploy-dumps-pruned
+run_phase retention-policy
+run_phase restore-test-passes
+run_phase restore-test-catches-a-bad-restore
+run_phase alive-pings-while-healthy
+run_phase alive-stops-when-a-service-stops
 run_phase container-logs-go-to-journald
 run_phase power-off
 docker restart "$name" >/dev/null
 run_phase wait-for-boot
 run_phase stays-locked-after-boot
 run_phase dumps-fail-while-locked
+run_phase jobs-fail-while-locked
 run_phase runbook-unlock
 run_phase services-come-back
+run_phase jobs-come-back
 echo "All server setup checks passed."
