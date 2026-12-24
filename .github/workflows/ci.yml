@@ -62,3 +62,20 @@ jobs:
 
       - name: Lint the PR's commit messages
         run: npx commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+
+  shellcheck:
+    name: Shell scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # shellcheck comes with the runner image. tests/server/run.sh runs the
+      # setup script for real, but needs privileged containers with
+      # dm-crypt, so it runs on a developer's machine, not here.
+      - name: Run shellcheck
+        run: |
+          shellcheck --version
+          shellcheck server/setup.sh server/kitty-unlock tests/server/*.sh
