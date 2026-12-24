@@ -7,8 +7,11 @@
 #   sudo kitty-unlock
 set -euo pipefail
 
-name=kitty-data
-mount_point=/srv/kitty-data
+# setup.sh fills in the mapping name and the mount point as it installs
+# this script, so setup.sh is the one place that sets them. Run the
+# installed copy, not this one.
+readonly name='@VOLUME_NAME@'
+readonly mount_point='@MOUNT_POINT@'
 
 [[ $(id -u) == 0 ]] || {
   echo "kitty-unlock: run as root: sudo kitty-unlock" >&2
