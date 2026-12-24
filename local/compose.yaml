@@ -29,22 +29,15 @@ services:
       retries: 30
 
   migrate:
-    # TEMPORARY, until kitty-ops#13 runs migrations with the backend image. The kitty-backend
-    # image doesn't hold dbmate or the migrations yet, so this builds a dbmate image, pinned by
-    # digest, with db/migrations from kitty-backend's develop branch on GitHub. It rebuilds on
-    # each `up`, so it runs develop's latest migrations.
-    build:
-      context: https://github.com/potluck-labs/kitty-backend.git#develop
-      dockerfile_inline: |
-        FROM amacneil/dbmate:2.39.0@sha256:cf738768465232029c7f74bf0512f8e7d3a50e074ee59dcdc36843b5916b46a4
-        COPY db/migrations /db/migrations
-    pull_policy: build
+    # The backend's own image, which holds dbmate and its migrations, logging in as kitty_owner,
+    # as the production stack does. The migrations always match the backend that starts next.
+    image: ghcr.io/potluck-labs/kitty-backend:develop
     environment: *kitty-owner
     # A shell builds the URL from the variables above. $$ keeps Compose from reading them.
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
-        exec dbmate --no-dump-schema --migrations-dir=/db/migrations
+        exec dbmate --no-dump-schema --migrations-dir=/app/db/migrations
         --url="postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$POSTGRES_DB?sslmode=disable"
         up
     depends_on:
