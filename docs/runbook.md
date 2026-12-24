@@ -46,7 +46,7 @@ The server runs Ubuntu 24.04. The Postgres data lives on a LUKS-encrypted volume
 
    If it shows `Exited`, start it as in step 3. Once kitty-telegram-bot#11 gives the image a healthcheck, wait for `(healthy)` as for the backend instead.
 
-5. Check that the Healthchecks.io check for the backend and the bot turns green again within a few minutes.
+5. Check that the Healthchecks.io check "Kitty alive" turns green again within a few minutes. It needs the bot up for a minute. "Kitty backup" turns green after the next full hour. See [Backups and Healthchecks.io](#backups-and-healthchecksio).
 
 Known gap: kitty-ops#7 asks for the backend to start before the bot, but Docker's restart policies bring both stacks back at once when `kitty-unlock` starts Docker, so nothing here enforces that order. The bot's retries cover it.
 
@@ -57,11 +57,12 @@ If `kitty-unlock` says Docker is not installed yet, the root disk was reinstalle
 The volume is mounted at `/srv/kitty-data`. Only data that ADR 0010 must keep encrypted goes there:
 
 - the Postgres data directory, at the path the backend's deploy settings name, under `/srv/kitty-data`.
-- `/srv/kitty-data/dumps`, owned by `deploy` with mode `0700`. It holds only the `pg_dump` files the backend deploy takes before it migrates, one dated file per deploy. The backend's deploy settings name this path. Once kitty-ops#8 lands, a timer deletes deploy dumps older than 30 days, so no copy of the data outlives the backups. Nothing else goes in it.
+- `/srv/kitty-data/dumps`, owned by `deploy` with mode `0700`. It holds only the `pg_dump` files the backend deploy takes before it migrates, one dated file per deploy. The backend's deploy settings name this path. The hourly backup deletes deploy dumps older than 30 days, so no copy of the data outlives the backups. Nothing else goes in it.
+- `/srv/kitty-data/backup`, owned by `root` with mode `0700`. It holds `kitty-jobs.env`, the settings and secrets of the backup jobs, and the restic cache and temporary files. The restore test keeps its throwaway database here while it runs (local ADR 0002).
 
 The Postgres data stays encrypted only if the service stacks bind-mount paths under `/srv/kitty-data`. A named Docker volume would land in `/var/lib/docker`, on the unencrypted root disk, so no stack may keep that data in one.
 
-No copy of the database goes anywhere else on the server: not `/tmp`, not the `deploy` user's home, not any other path on the root disk. Once kitty-ops#8 lands, the hourly backup streams each dump straight into restic and writes no dump file.
+No copy of the database goes anywhere else on the server: not `/tmp`, not the `deploy` user's home, not any other path on the root disk. The hourly backup streams each dump straight into restic and writes no dump file. systemd lets the backup jobs write only to `/srv/kitty-data`.
 
 Never copy anything from the volume to another path on the server. While the volume is not mounted, `/srv/kitty-data` is an empty directory that nobody can write to, not even root, so nothing falls back to the unencrypted root disk.
 
@@ -84,6 +85,102 @@ sudo docker logs <container>
 sudo journalctl CONTAINER_NAME=<container> --since -1h
 sudo journalctl --output short-iso | head -n 1   # the oldest entry kept
 ```
+
+## Backups and Healthchecks.io
+
+Three systemd timers run `kitty-jobs`. Each job pings its Healthchecks.io check only as its last step, so a job that fails sends no ping, and Healthchecks.io alerts the developers' private Telegram chat when a ping is late.
+
+| Timer | When | What it does | Check |
+|---|---|---|---|
+| `kitty-backup.timer` | every hour, on the hour | streams `pg_dump -Fc` of the Kitty database and `pg_dumpall --globals-only` into restic as `/kitty.dump` and `/globals.sql`, keeps 48 hourly and 30 daily snapshots and prunes the rest, deletes deploy dumps older than 30 days | Kitty backup |
+| `kitty-restore-test.timer` | Sundays at 03:30, server time | takes a fresh backup, restores the latest dump into a throwaway Postgres, compares every table's row count with the live database, checks that the newest User is there, then removes the container and its data | Kitty restore test |
+| `kitty-alive.timer` | every minute | checks that the backend container is healthy and the bot container is healthy. The bot has no healthcheck yet, so until it gets one it counts as healthy once it has been up a minute | Kitty alive |
+
+The jobs read their settings and secrets from `/srv/kitty-data/backup/kitty-jobs.env` on the volume (local ADR 0002). While the volume is locked, every job fails and writes nothing.
+
+### Turn on the backups
+
+Do this once the server is built and the backend and bot stacks run, on production day (kitty-ops#9).
+
+1. In Healthchecks.io, create three checks. Each alerts the private Telegram chat:
+   - "Kitty alive": period 1 minute, grace 3 minutes.
+   - "Kitty backup": cron `0 * * * *`, time zone UTC, grace 30 minutes.
+   - "Kitty restore test": cron `30 3 * * 0`, time zone UTC, grace 2 hours.
+
+   Keep each check's ping URL for step 4.
+2. In the shared password manager, create the entry "Kitty restic repository" with a new random password of at least 32 characters, and store the backup provider's login there too.
+3. For a repository over SFTP, make the key the server logs in to the provider with, on the volume:
+
+   ```sh
+   sudo ssh-keygen -t ed25519 -N '' -C kitty-backup -f /srv/kitty-data/backup/provider-key
+   sudo cat /srv/kitty-data/backup/provider-key.pub
+   ```
+
+   Add the public key at the provider. Then save the provider's host key, and check its fingerprint against the one the provider publishes. Add `-p <port>` if the provider takes SFTP on another port:
+
+   ```sh
+   ssh-keyscan <provider-host> | sudo tee /srv/kitty-data/backup/provider-known-hosts
+   ssh-keygen -lf /srv/kitty-data/backup/provider-known-hosts
+   ```
+
+   The key needs no entry in the password manager. If the volume is lost, make a new one.
+4. Write the settings file from `server/kitty-jobs.env.example`. It must stay on the volume, owned by root with mode `0600`:
+
+   ```sh
+   sudo install -m 600 /dev/null /srv/kitty-data/backup/kitty-jobs.env
+   sudo nano /srv/kitty-data/backup/kitty-jobs.env
+   ```
+
+   Fill in the repository, restic's password, the SFTP command or the access key, the Compose project names from `sudo docker compose ls`, and the three ping URLs.
+5. Create the repository: `sudo kitty-jobs restic init`.
+6. Take the first backup and the first restore test. Both must finish without an error:
+
+   ```sh
+   sudo systemctl start kitty-restore-test.service
+   sudo journalctl -u kitty-backup.service -u kitty-restore-test.service -n 30
+   sudo kitty-jobs restic snapshots
+   ```
+
+   The restore test takes a backup first. The journal must end with "The row counts of … tables match the live database." and "The newest User … is there.", and the snapshots must list `/kitty.dump` and `/globals.sql`. All three checks turn green in Healthchecks.io.
+
+### When Healthchecks.io alerts
+
+Each job's journal says why it failed:
+
+```sh
+sudo journalctl -u kitty-alive.service -n 20
+sudo journalctl -u kitty-backup.service -n 50
+sudo journalctl -u kitty-restore-test.service -n 50
+```
+
+- **Kitty alive:** after a reboot, the volume is locked: [bring the server back](#bring-the-server-back-after-a-reboot). Otherwise the journal names the container that isn't healthy.
+- **Kitty backup:** fix the cause, then run `sudo systemctl start kitty-backup.service` and check that it finishes.
+- **Kitty restore test:** the journal lists the live and the restored row counts. A User who signed up during the test can make one count differ, so run `sudo systemctl start kitty-restore-test.service` again. If it fails again, the backups are broken: treat it as an incident.
+
+### Restore after losing the server
+
+The restore test runs these same steps every week, into a throwaway container.
+
+1. Build the server with [Build the server from scratch](#build-the-server-from-scratch), and write `kitty-jobs.env` as in [Turn on the backups](#turn-on-the-backups) steps 3 and 4, with the existing repository and restic password. Don't run `restic init`.
+2. Deploy the backend with its "Deploy version" workflow, at the version that ran before. Then stop the backend container, so nothing writes while you restore. Use the names from `sudo docker ps`:
+
+   ```sh
+   sudo docker stop <backend-container>
+   ```
+
+3. Restore the roles, then the database, from the latest snapshot:
+
+   ```sh
+   sudo kitty-jobs restic dump --host kitty --path /globals.sql latest /globals.sql |
+     sudo docker exec -i <postgres-container> psql -X -U kitty_owner -d postgres
+   sudo kitty-jobs restic dump --host kitty --path /kitty.dump latest /kitty.dump |
+     sudo docker exec -i <postgres-container> pg_restore -U kitty_owner -d kitty \
+       --clean --if-exists --exit-on-error
+   ```
+
+   The roles exist already, so `psql` reports "role … already exists" for each. That is expected. Each dump streams from restic into Postgres, and no file lands on the server. Never `restic restore` to a path on the server.
+
+4. Start the backend: `sudo docker start <backend-container>`. Then deploy the bot, and check both stacks as in [Bring the server back after a reboot](#bring-the-server-back-after-a-reboot), steps 3 to 5.
 
 ## Build the server from scratch
 
@@ -129,6 +226,7 @@ Steps:
 7. Run the script again. It must print `No changes.`
 8. If the provider's image came with a default user, such as `ubuntu`, remove it once your own login works: `sudo deluser --remove-home ubuntu`.
 9. Run the checks in [Verify the server](#verify-the-server).
+10. Once the backend and bot stacks run, [turn on the backups](#turn-on-the-backups).
 
 ### What the script sets up
 
@@ -142,7 +240,10 @@ Steps:
 - The `deploy` user that CI logs in as. It is in the `docker` group, which equals root on this server, and has no sudo.
 - The `dumps` directory on the volume, at `/srv/kitty-data/dumps`, for the backend deploy's dumps. Only `deploy` can use it.
 - The Docker network `kitty`, where the backend and bot stacks meet.
-- `kitty-unlock`, in `/usr/local/sbin`.
+- The `backup` directory on the volume, at `/srv/kitty-data/backup`, for the backup jobs' settings and secrets. Only root can use it.
+- restic, pinned to one release and checked against its checksum, in `/usr/local/bin`. Ubuntu's own restic is too old.
+- `kitty-unlock` and `kitty-jobs`, in `/usr/local/sbin`.
+- The timers for the hourly backup, the weekly restore test, and the per-minute check. See [Backups and Healthchecks.io](#backups-and-healthchecksio).
 
 ### Change admins or keys
 
@@ -219,7 +320,7 @@ Run these after each build from scratch, and before Launch as part of #15. Each 
 
    The first must show `700 deploy:deploy`, and the second `/dev/mapper/kitty-data`.
 
-   Once the backend deploy (kitty-backend#13) and the hourly backup (kitty-ops#8) exist, also check that no dump landed on the root disk. Within two hours after a deploy and a backup, on the server:
+   Once the backend deploy (kitty-backend#13) exists, also check that no dump landed on the root disk. Within two hours after a deploy and a backup, on the server:
 
    ```sh
    sudo find / -xdev -type f -mmin -120 -not -path '/proc/*' -not -name '*.luks' \
@@ -230,6 +331,15 @@ Run these after each build from scratch, and before Launch as part of #15. Each 
 
 8. The volume stays locked after a reboot. Follow [Reboot on purpose](#reboot-on-purpose). Before you unlock, `sudo docker ps` must fail with "Cannot connect to the Docker daemon", and `ls /dev/mapper` must not list `kitty-data`. `ls -A /srv/kitty-data` must show nothing, not even `dumps`. Then [bring the server back](#bring-the-server-back-after-a-reboot).
 
+9. The backup jobs are scheduled and the backups exist. On the server:
+
+   ```sh
+   systemctl list-timers 'kitty-*'
+   sudo kitty-jobs restic snapshots --latest 2
+   ```
+
+   The first must list `kitty-alive.timer`, `kitty-backup.timer`, and `kitty-restore-test.timer`, each with a next run. The second must show `/kitty.dump` and `/globals.sql` from within the last hour. In Healthchecks.io, all three Kitty checks must be green.
+
 ## Test the script without a server
 
-`tests/server/run.sh` runs the script twice in a systemd Ubuntu 24.04 container, simulates a reboot, and unlocks with `kitty-unlock`. It needs Docker with privileged containers. It can't show what only a real server shows: a real reboot, a provider's block storage volume, and SSH from outside.
+`tests/server/run.sh` runs the script twice in a systemd Ubuntu 24.04 container, simulates a reboot, and unlocks with `kitty-unlock`. It also runs the backup jobs against stand-in backend and bot stacks, a restic repository over SFTP on the same container, and a fake Healthchecks.io. It needs Docker with privileged containers. It can't show what only a real server shows: a real reboot, a provider's block storage volume, the real backup provider and Healthchecks.io, and SSH from outside.
