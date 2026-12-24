@@ -1,5 +1,6 @@
-# Both services' develop images on one machine, for a run before a release and for the smoke
-# checklist (docs/smoke-checklist.md). See "Run both services locally" in the README.
+# Both services' develop images on one machine, to try them together. The smoke checklist
+# (docs/smoke-checklist.md) uses it too, first before going to production in milestone 8, never
+# in a PR. See "Run both services locally" in the README.
 #
 # Values come from local/.env, which git ignores. Copy local/.env.example to start it.
 # No service publishes a port (ADR 0006). The bot uses long polling, so it needs none.
@@ -13,6 +14,10 @@ x-kitty-owner: &kitty-owner
   POSTGRES_USER: kitty_owner
   POSTGRES_PASSWORD: kitty_owner_local
   POSTGRES_DB: kitty
+
+# migrate and the backend share one image, so the migrations always match the backend that
+# starts after them.
+x-backend-image: &backend-image ghcr.io/potluck-labs/kitty-backend:develop
 
 services:
   postgres:
@@ -29,22 +34,14 @@ services:
       retries: 30
 
   migrate:
-    # TEMPORARY, until kitty-ops#13 runs migrations with the backend image. The kitty-backend
-    # image doesn't hold dbmate or the migrations yet, so this builds a dbmate image, pinned by
-    # digest, with db/migrations from kitty-backend's develop branch on GitHub. It rebuilds on
-    # each `up`, so it runs develop's latest migrations.
-    build:
-      context: https://github.com/potluck-labs/kitty-backend.git#develop
-      dockerfile_inline: |
-        FROM amacneil/dbmate:2.39.0@sha256:cf738768465232029c7f74bf0512f8e7d3a50e074ee59dcdc36843b5916b46a4
-        COPY db/migrations /db/migrations
-    pull_policy: build
+    # The backend image holds dbmate and its migrations, as in the production stack.
+    image: *backend-image
     environment: *kitty-owner
     # A shell builds the URL from the variables above. $$ keeps Compose from reading them.
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
-        exec dbmate --no-dump-schema --migrations-dir=/db/migrations
+        exec dbmate --no-dump-schema --migrations-dir=/app/db/migrations
         --url="postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$POSTGRES_DB?sslmode=disable"
         up
     depends_on:
@@ -53,7 +50,7 @@ services:
 
   backend:
     # The image has its own healthcheck on GET /health.
-    image: ghcr.io/potluck-labs/kitty-backend:develop
+    image: *backend-image
     environment:
       DATABASE_URL: postgres://kitty_app:kitty_app_local@postgres:5432/kitty
       TELEGRAM_CHANNEL_API_KEY: ${CHANNEL_API_KEY?Set CHANNEL_API_KEY in local/.env}
