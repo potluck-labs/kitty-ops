@@ -1,6 +1,8 @@
-# Both services' develop images on one machine, to try them together. The smoke checklist
-# (docs/smoke-checklist.md) uses it too, first before going to production in milestone 8, never
-# in a PR. See "Run both services locally" in the README.
+# Both services on one machine, to try them together. It runs their develop images, or the
+# releases that BACKEND_VERSION and BOT_VERSION name. The manual test checklist
+# (docs/manual-test-checklist.md) uses it. The smoke checklist (docs/smoke-checklist.md) uses it
+# too, first before going to production in milestone 8, never in a PR. See "Run both services
+# locally" in the README.
 #
 # Values come from local/.env, which git ignores. Copy local/.env.example to start it.
 # No service publishes a port (ADR 0006). The bot uses long polling, so it needs none.
@@ -17,7 +19,7 @@ x-kitty-owner: &kitty-owner
 
 # migrate and the backend share one image, so the migrations always match the backend that
 # starts after them.
-x-backend-image: &backend-image ghcr.io/potluck-labs/kitty-backend:develop
+x-backend-image: &backend-image ghcr.io/potluck-labs/kitty-backend:${BACKEND_VERSION:-develop}
 
 services:
   postgres:
@@ -67,7 +69,7 @@ services:
     command: ["redis-server", "--save", "", "--appendonly", "no"]
 
   bot:
-    image: ghcr.io/potluck-labs/kitty-telegram-bot:develop
+    image: ghcr.io/potluck-labs/kitty-telegram-bot:${BOT_VERSION:-develop}
     environment:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN?Set TELEGRAM_BOT_TOKEN in local/.env}
       CHANNEL_API_KEY: ${CHANNEL_API_KEY?Set CHANNEL_API_KEY in local/.env}
